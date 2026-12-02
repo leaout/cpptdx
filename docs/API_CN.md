@@ -28,7 +28,15 @@ HQ K 线与实时快照接口优先使用 Round2 帧协议（握手 `0x000d`、K
 | `count` | 请求记录数。省略时采用接口默认值；请求数会受服务端上限约束。 |
 | 日期 | HQ 日期范围支持 `YYYY-MM-DD` 或 `YYYYMMDD`；ExHq 历史接口使用 `YYYYMMDD`。 |
 | 本地缓存 | 远程结果会按接口支持情况写入 DuckDB。缓存未命中时，本地查询返回空数组、空结果或 `404`；它不会隐式回源。 |
-| 错误响应 | 参数错误通常为 `400`；DuckDB 或客户端不可用为 `503`；本地无此记录可能为 `404`；上游数据异常可能返回空结果或 `502`。检查 HTTP 状态和响应体，不要把 `200 []` 当成已有行情数据。 |
+| 错误响应 | 参数错误通常为 `400`；DuckDB 不可用或远程 HQ/ExHq 请求队列已满/超时为 `503`；本地无此记录可能为 `404`；上游数据异常可能返回空结果或 `502`。远程请求会短暂排队；收到 `503` 时按 `Retry-After: 2` 退避重试。 |
+
+### 收盘后历史日线同步
+
+服务默认在本机时区每个工作日 15:10 后启动后台同步。它先确认上游已有当日指数日线，再同步深市和沪市证券列表中的个股日 K，以及配置的常用指数日 K。每只证券首次同步默认拉取最近 260 根日 K（约一年交易日），之后每天只请求最新一根；DuckDB 使用主键 upsert。所有通过探测的 HQ 上游节点（含主节点）均参与任务分配，每节点按间隔限速，worker 数量按可用节点与待处理证券数自动决定。失败项按间隔重试，逐证券进度保存在 DuckDB，服务重启后跳过已完成项。
+
+配置位于 `config/application.yml` 的 `history_sync`：`enabled` 控制任务，`close_time` 设置启动时间，`initial_daily_bars` 可设为 `0` 关闭历史预取（最大 800），当前为 260 根；`request_interval_ms` 当前为每节点 500ms。主节点和通过日 K 探测的备用节点都参与，worker 数量自动决定，无固定并发度配置。状态中的 `runtime.active_upstreams` 表示可用连接数。普通每日同步会跳过已完成证券；重新补齐一年可调用 `POST /api/history-sync/backfill`。该请求会将一年同步排到工作日收盘后，清除补数进度标记并重拉 260 根，不会删除已落库 K 线。预取只覆盖最近配置根数，不代表完整上市以来历史。分钟线、逐笔、快照、财务资料及其他接口仍在远程接口被调用时缓存，不会由该任务全市场下载。
+
+用 `GET /api/storage/inventory` 查看本机各表的实际行数和 K 线周期统计；`GET /api/history-sync/status` 查看同步设置、当前进度和最近结果。回测若要求绝不访问网络，请使用 `/api/local/klines` 或 `/api/local/kdata`，并先确认本地已包含目标日期范围；`/api/klines?cache_first=1` 未命中时仍会回源。
 
 ### HQ K 线周期
 
@@ -51,12 +59,17 @@ HQ K 线与实时快照接口优先使用 Round2 帧协议（握手 `0x000d`、K
 | --- | --- | --- | --- |
 | 服务健康 | `GET /health` | — | 返回 `{"status":"ok"}`。 |
 | 存储状态 | `GET /api/storage/status` | — | 返回 DuckDB 是否可用及后端类型。 |
+| 本地数据盘点 | `GET /api/storage/inventory` | — | 返回 DuckDB 各表行数、个股/指数 K 线周期统计及收盘同步状态。 |
+| 历史同步状态 | `GET /api/history-sync/status` | — | 查看收盘同步配置、任务进度和最近运行结果。 |
+| 一键补齐一年日 K | `POST /api/history-sync/backfill` | — | 接受后在工作日收盘后重置进度并重新拉取 `initial_daily_bars` 根。返回 `202` 表示已排队；已有 K 线不会删除。任务运行中或已排队时返回 `409`，服务或 DuckDB 不可用时返回 `503`。 |
+| 按清单补齐历史 5 分钟 K 线 | `POST /api/history-sync/5m/backfill` | JSON 清单 | 后台执行，返回 `202`。同步中重复提交返回 `409`。 |
+| 查询 5 分钟补数进度 | `GET /api/history-sync/5m/status` | — | 查询最近一次任务的状态、覆盖数和未核验日期。 |
 | 证券总数 | `GET /api/securities/count` | `GET /api/local/securities/count` | 可选 `market`；返回 `{market,count}`。本地数量是已缓存记录数，不代表上游总数。 |
 | 证券列表 | `GET /api/securities` | `GET /api/local/securities` | 可选 `market`、`start`；一次读取一个最多 1000 条的页。远程返回的页写入缓存。 |
-| 个股 K 线 | `GET /api/klines` | `GET /api/local/klines` | `market`、`code`、`cat`、`start`、`count`。例如 `?market=1&code=600000&cat=9&start=0&count=100`。 |
-| 指数 K 线 | `GET /api/index/klines` | `GET /api/local/index/klines` | 参数同个股 K 线，读取指数数据及独立缓存表。 |
+| 个股 K 线 | `GET /api/klines` | `GET /api/local/klines` | `market`、`code`、`cat`、`start`、`count`；单次最多 800 条。回测可加 `cache_first=1`，若 DuckDB 已有完整请求页则直接读取，否则回源并填充缓存。响应头 `X-Cache` 和 `X-Data-Source` 标明来源。 |
+| 指数 K 线 | `GET /api/index/klines` | `GET /api/local/index/klines` | 参数同个股 K 线，读取指数数据及独立缓存表；同样支持 `cache_first=1`。 |
 | 日期范围日线 | `GET /api/kdata` | `GET /api/local/kdata` | `code`、`start_date`、`end_date`；本地接口另接受 `market`。例如 `?code=600000&start_date=2026-01-01&end_date=2026-11-12`。远程接口按页拉取日线并缓存。 |
-| 最新快照 | `GET /api/snapshots` | `GET /api/local/snapshots` | `stocks` 为 URL 编码的 JSON 数组，每项形如 `{"market":1,"code":"600000"}`。 |
+| 最新快照 | `GET /api/snapshots` | `GET /api/local/snapshots` | `stocks` 为 URL 编码的 JSON 数组，每项形如 `{"market":1,"code":"600000"}`。响应附带逐证券 `trade_date` 和 `trade_date_source`。 |
 | 当日分时 | `GET /api/minute` | `GET /api/local/minute` | `market`、`code`。 |
 | 历史分时 | `GET /api/history/minute` | `GET /api/local/history/minute` | `market`、`code`、`date`。 |
 | 当日逐笔成交 | `GET /api/transactions` | `GET /api/local/transactions` | `market`、`code`、`start`、`count`。 |
@@ -68,6 +81,15 @@ HQ K 线与实时快照接口优先使用 Round2 帧协议（握手 `0x000d`、K
 | 板块文件元数据 | `GET /api/block/meta` | `GET /api/local/block/meta` | `blockfile`，如 `block_gn.dat`；包含文件大小与哈希。 |
 | 板块文件字节范围 | `GET /api/block/content` | `GET /api/local/block/content` | `blockfile`、`start`、`size`；返回 `application/octet-stream`，范围长度最多 1,000,000 字节。 |
 | 板块成分解析 | `GET /api/block/parsed` | `GET /api/local/block/parsed` | `blockfile`；远程接口分块下载、解析并缓存成分列表。 |
+
+5 分钟补数可以直接提交 Curs 的缺口 JSON。其中 `empty_entry_tapes` 和 `missing_exit_tapes` 为数组，每条包含 `stock_code`（如 `600000.SH`）和 `date`（如 `2026-10-13`）。两个数组合计支持最多 10,000 个不同的股票与日期组合。
+
+```powershell
+curl.exe -H "Content-Type: application/json" --data-binary "@E:\pro\curs\logs\backtest-duckdb-missing-5m.json" http://127.0.0.1:8022/api/history-sync/5m/backfill
+curl.exe http://127.0.0.1:8022/api/history-sync/5m/status
+```
+
+任务跳过本地已有 48 根的日期，补齐后从 DuckDB 回读核验。停牌等不足 48 根的日期列在 `unverified`。任务状态保存在服务进程中，已写入的 K 线保存在 DuckDB，服务重启后可重新提交同一清单。
 
 快照请求示例（需对 `stocks` 整个值进行 URL 编码）：
 
@@ -127,6 +149,10 @@ GET /api/exhq/bars?market=42&code=IMCI&category=9&start=0&count=100
 | ExHq 分时 | `hour`、`minute`、`price`、`avg_price`、`volume`、`open_interest` |
 | ExHq 逐笔 | `date`、`hour`、`minute`、`price`、`volume`、`direction`、`nature_name` |
 
+HQ 快照的 `datetime` 是行情服务器提供的时分秒编码，格式为 `HH*10000000 + MM*100000 + SS`，例如 `104700017` 表示 `10:47:17`，不是完整时间戳。快照响应另附 `trade_date`（`YYYY-MM-DD`），由同一证券最近一根原生 `0x052d` 分钟 K 线推导；分钟 K 线不可用时回退到日 K。`trade_date_source` 标明 `tdx_0x052d_1m` 或 `tdx_0x052d_daily`；本地缓存接口使用 `duckdb_1m` 或 `duckdb_daily`。远程快照会将成功日期缓存 60 秒、失败结果缓存 10 秒，减少轮询时对同一证券重复查询。若没有有效 K 线，日期返回 `null`，调用方应按无法确认交易日处理，不能把服务器日期冒充行情日期。
+
+`/api/snapshots` 在一次 HTTP 请求内先取 `0x054c` 基础行情，再用 `0x0547` 首次刷新补齐买一至买五、卖一至卖五，并合并到同一个响应对象；调用方不需要再发深度请求。若上游没有返回可解析的刷新记录，基础快照仍会返回，二至五档字段会保持 `0`。该行情接口不提供涨停价或跌停价，需从独立权威数据源获取或按明确规则计算。
+
 示例响应（数字仅说明 JSON 结构）：
 
 ```json
@@ -156,7 +182,7 @@ GET /api/exhq/bars?market=42&code=IMCI&category=9&start=0&count=100
 
 ## 排查建议
 
-- `503`：确认 DuckDB 已启用，或对应 HQ/ExHq 客户端已连接；检查 `config/application.yml` 的节点与端口。
+- `503`：确认 DuckDB 已启用，或对应 HQ/ExHq 客户端已连接；如果响应为 `upstream_busy`，按 `Retry-After` 延迟重试并降低并发。回测重复读取已缓存的历史 K 线时使用 `cache_first=1` 或 `/api/local/klines`，避免占用远程连接。
 - 本地接口返回 `[]` 或 `404`：先调用对应远程接口，再查询本地缓存。空结果也可能表示上游无数据。
 - HQ K 线遇到上游短包时，解析器会拒绝不完整记录并返回空数组，避免将损坏数据当成有效行情。若返回空数组，可先核对 Round2 节点可用性清单。
 - URL 中的 JSON、中文文件名和特殊字符需要进行百分号编码。可以使用 `curl --get --data-urlencode` 构造查询参数。

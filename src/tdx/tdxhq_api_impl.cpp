@@ -170,10 +170,22 @@ std::vector<SnapShot> parse_round2_snapshots(const std::vector<char>& data,
             !read_round2_varint(record, pos, current_volume) || pos + 4 > record.size()) return {};
         const double price_value = price / 100.0;
         snapshot.price = price_value;
-        snapshot.last_close = (price + pre_close * 10) / 100.0;
-        snapshot.open = (price + open * 10) / 100.0;
-        snapshot.high = (price + high * 10) / 100.0;
-        snapshot.low = (price + low * 10) / 100.0;
+        // 0x054c encodes these deltas in the same 0.01-yuan unit as price.
+        // Multiplying by 10 made normal deltas look 10x too large.
+        snapshot.last_close = (price + pre_close) / 100.0;
+        snapshot.open = (price + open) / 100.0;
+        snapshot.high = (price + high) / 100.0;
+        snapshot.low = (price + low) / 100.0;
+        if (snapshot.price < 0 || snapshot.last_close < 0 || snapshot.open < 0 ||
+            snapshot.high < 0 || snapshot.low < 0 ||
+            (snapshot.price > 0 && snapshot.high > 0 && snapshot.low > snapshot.high)) {
+            return {};
+        }
+        // Round2 provides server time-of-day, not a calendar date. Match the
+        // legacy snapshot parser's normalized time representation.
+        if (time >= 0 && time <= std::numeric_limits<int>::max()) {
+            snapshot.datetime = format_time(static_cast<int>(time));
+        }
         snapshot.reversed_bytes0 = time;
         snapshot.reversed_bytes1 = unknown1;
         snapshot.vol = volume;
@@ -189,12 +201,117 @@ std::vector<SnapShot> parse_round2_snapshots(const std::vector<char>& data,
         snapshot.b_vol = outside;
         snapshot.reversed_bytes2 = unknown2;
         snapshot.reversed_bytes3 = open_amount * 100;
-        snapshot.bid1 = (price + bid * 10) / 100.0;
-        snapshot.ask1 = (price + ask * 10) / 100.0;
+        snapshot.bid1 = (price + bid) / 100.0;
+        snapshot.ask1 = (price + ask) / 100.0;
         snapshot.bid_vol1 = bid_volume;
         snapshot.ask_vol1 = ask_volume;
         // Round2 records may include a short opaque trailer after the exposed fields.
         result.push_back(snapshot);
+    }
+    return result;
+}
+
+struct Round2DepthSnapshot {
+    Market market = Market::kSZ;
+    std::string code;
+    std::array<double, 5> bid_prices{};
+    std::array<double, 5> ask_prices{};
+    std::array<long long, 5> bid_volumes{};
+    std::array<long long, 5> ask_volumes{};
+};
+
+bool parse_round2_depth_record(const std::vector<char>& record, Round2DepthSnapshot& depth) {
+    if (record.size() < 9) return false;
+    const auto market = static_cast<unsigned char>(record[0]);
+    if (market > static_cast<unsigned char>(Market::kSH)) return false;
+    depth.market = static_cast<Market>(market);
+    depth.code.assign(record.data() + 1, 6);
+    if (depth.code.find_first_not_of("0123456789") != std::string::npos) return false;
+
+    size_t pos = 9; // market, code, and active sequence
+    std::array<std::int64_t, 5> price_deltas{};
+    for (auto& value : price_deltas) {
+        if (!read_round2_varint(record, pos, value)) return false;
+    }
+    if (pos + 4 > record.size()) return false;
+    pos += 4; // refresh time
+
+    std::int64_t ignored;
+    if (!read_round2_varint(record, pos, ignored) || // status / reserved
+        !read_round2_varint(record, pos, ignored) || // total volume
+        !read_round2_varint(record, pos, ignored)) return false; // current volume
+    if (pos + 4 > record.size()) return false;
+    pos += 4; // compact amount
+    for (int i = 0; i < 4; ++i) {
+        if (!read_round2_varint(record, pos, ignored)) return false;
+    } // inside, outside, reserved, and open amount
+
+    constexpr std::array<const char*, 8> etf_prefixes = {
+        "15", "16", "50", "51", "52", "53", "56", "58"
+    };
+    const bool etf_price = std::any_of(etf_prefixes.begin(), etf_prefixes.end(), [&](const char* prefix) {
+        return depth.code.compare(0, 2, prefix) == 0;
+    });
+    const double divisor = etf_price ? 10.0 : 1.0;
+    const double current_milli = static_cast<double>(price_deltas[0]) * 10.0;
+    for (size_t level = 0; level < 5; ++level) {
+        std::int64_t bid_delta, ask_delta, bid_volume, ask_volume;
+        if (!read_round2_varint(record, pos, bid_delta) || !read_round2_varint(record, pos, ask_delta) ||
+            !read_round2_varint(record, pos, bid_volume) || !read_round2_varint(record, pos, ask_volume)) return false;
+        depth.bid_prices[level] = (current_milli + static_cast<double>(bid_delta) * 10.0) / divisor / 1000.0;
+        depth.ask_prices[level] = (current_milli + static_cast<double>(ask_delta) * 10.0) / divisor / 1000.0;
+        depth.bid_volumes[level] = bid_volume;
+        depth.ask_volumes[level] = ask_volume;
+    }
+    return true;
+}
+
+std::vector<Round2DepthSnapshot> parse_round2_depth_snapshots(
+    const std::vector<char>& response, const std::vector<std::pair<std::string, Market>>& codes) {
+    if (response.size() < 2 || codes.empty()) return {};
+    std::vector<char> decoded(response);
+    for (auto& byte : decoded) {
+        byte = static_cast<char>(static_cast<unsigned char>(byte) ^ 0x93);
+    }
+
+    const auto count = read_u16(decoded.data());
+    if (count == 0) return {};
+    if (count > codes.size()) return {};
+
+    std::vector<std::array<char, 7>> markers;
+    markers.reserve(codes.size());
+    for (const auto& [code, market] : codes) {
+        std::array<char, 7> marker{};
+        marker[0] = static_cast<char>(market);
+        std::copy_n(code.data(), std::min<size_t>(code.size(), 6), marker.data() + 1);
+        markers.push_back(marker);
+    }
+
+    std::vector<size_t> starts{2};
+    size_t search_from = 9;
+    while (starts.size() < count) {
+        size_t next_start = decoded.size();
+        for (const auto& marker : markers) {
+            const auto found = std::search(decoded.begin() + static_cast<std::ptrdiff_t>(search_from), decoded.end(),
+                                           marker.begin(), marker.end());
+            if (found != decoded.end()) {
+                next_start = std::min(next_start, static_cast<size_t>(std::distance(decoded.begin(), found)));
+            }
+        }
+        if (next_start == decoded.size()) return {};
+        starts.push_back(next_start);
+        search_from = next_start + 7;
+    }
+
+    std::vector<Round2DepthSnapshot> result;
+    result.reserve(count);
+    for (size_t i = 0; i < starts.size(); ++i) {
+        const size_t end = i + 1 < starts.size() ? starts[i + 1] : decoded.size();
+        std::vector<char> record(decoded.begin() + static_cast<std::ptrdiff_t>(starts[i]),
+                                 decoded.begin() + static_cast<std::ptrdiff_t>(end));
+        Round2DepthSnapshot depth;
+        if (!parse_round2_depth_record(record, depth)) return {};
+        result.push_back(std::move(depth));
     }
     return result;
 }
@@ -258,7 +375,9 @@ bool TdxHqApiImpl::connect(const string& host, const string& port) {
 vector<Kline> TdxHqApiImpl::get_security_klines(Category cat, Market market, 
                                                 const std::string& code, 
                                                 unsigned short start, unsigned short count) {
-    if (round2_socket_ && count > 0 && count <= 800) {
+    // 0x0547 refresh closes its socket to avoid consuming unsolicited depth
+    // pushes as replies. send_round2() re-handshakes when the socket is absent.
+    if (count > 0 && count <= 800) {
         unsigned short period = static_cast<unsigned short>(cat);
         if (period == 9) period = 4; // pytdx's kDayK alias is daily bars.
         std::vector<char> body;
@@ -285,7 +404,7 @@ vector<Kline> TdxHqApiImpl::get_security_klines(Category cat, Market market,
 vector<Kline> TdxHqApiImpl::get_index_klines(Category cat, Market market,
                                               const std::string& code,
                                               unsigned short start, unsigned short count) {
-    if (round2_socket_ && count > 0 && count <= 800) {
+    if (count > 0 && count <= 800) {
         unsigned short period = static_cast<unsigned short>(cat);
         if (period == 9) period = 4;
         std::vector<char> body;
@@ -379,7 +498,62 @@ vector<SnapShot> TdxHqApiImpl::get_security_snapshots(const vector<pair<string, 
         }
         const auto response = send_round2(0x054c, body);
         auto snapshots = parse_round2_snapshots(response, stock_list);
-        if (!snapshots.empty()) return snapshots;
+        if (!snapshots.empty()) {
+            // 0x054c supplies the stable base quote and L1.  A first 0x0547
+            // refresh with cursor 0 supplies the five-level book.
+            std::vector<std::pair<std::string, Market>> depth_codes;
+            for (const auto& stock : stock_list) {
+                if (std::find(depth_codes.begin(), depth_codes.end(), stock) == depth_codes.end()) {
+                    depth_codes.push_back(stock);
+                }
+            }
+            constexpr size_t max_depth_codes = 100;
+            for (size_t start = 0; start < depth_codes.size(); start += max_depth_codes) {
+                const size_t count = std::min(max_depth_codes, depth_codes.size() - start);
+                std::vector<std::pair<std::string, Market>> batch(
+                    depth_codes.begin() + static_cast<std::ptrdiff_t>(start),
+                    depth_codes.begin() + static_cast<std::ptrdiff_t>(start + count));
+                std::vector<char> refresh_body;
+                append_u16(refresh_body, static_cast<std::uint16_t>(batch.size()));
+                for (const auto& [code, market] : batch) {
+                    refresh_body.push_back(static_cast<char>(market));
+                    std::array<char, 6> code_bytes{};
+                    std::copy_n(code.data(), std::min<size_t>(code.size(), code_bytes.size()), code_bytes.data());
+                    refresh_body.insert(refresh_body.end(), code_bytes.begin(), code_bytes.end());
+                    append_u32(refresh_body, 0); // cursor 0 requests the complete depth baseline.
+                }
+
+                const auto refresh_response = send_round2(0x0547, refresh_body);
+                const auto depth_records = parse_round2_depth_snapshots(refresh_response, batch);
+                for (const auto& depth : depth_records) {
+                    const auto snapshot = std::find_if(snapshots.begin(), snapshots.end(), [&](const SnapShot& item) {
+                        return item.market == depth.market && item.code == depth.code;
+                    });
+                    if (snapshot == snapshots.end()) continue;
+                    snapshot->bid1 = depth.bid_prices[0];
+                    snapshot->bid2 = depth.bid_prices[1];
+                    snapshot->bid3 = depth.bid_prices[2];
+                    snapshot->bid4 = depth.bid_prices[3];
+                    snapshot->bid5 = depth.bid_prices[4];
+                    snapshot->ask1 = depth.ask_prices[0];
+                    snapshot->ask2 = depth.ask_prices[1];
+                    snapshot->ask3 = depth.ask_prices[2];
+                    snapshot->ask4 = depth.ask_prices[3];
+                    snapshot->ask5 = depth.ask_prices[4];
+                    snapshot->bid_vol1 = depth.bid_volumes[0];
+                    snapshot->bid_vol2 = depth.bid_volumes[1];
+                    snapshot->bid_vol3 = depth.bid_volumes[2];
+                    snapshot->bid_vol4 = depth.bid_volumes[3];
+                    snapshot->bid_vol5 = depth.bid_volumes[4];
+                    snapshot->ask_vol1 = depth.ask_volumes[0];
+                    snapshot->ask_vol2 = depth.ask_volumes[1];
+                    snapshot->ask_vol3 = depth.ask_volumes[2];
+                    snapshot->ask_vol4 = depth.ask_volumes[3];
+                    snapshot->ask_vol5 = depth.ask_volumes[4];
+                }
+            }
+            return snapshots;
+        }
     }
     vector<SnapShot> ret;
     auto cmd = make_get_snap_request(stock_list);
@@ -516,6 +690,14 @@ std::vector<char> TdxHqApiImpl::send_round2(std::uint16_t command, const std::ve
     auto response = send_round2_unlocked(command, body);
     if (response.empty() && command != 0x000d && connect_round2_unlocked())
         response = send_round2_unlocked(command, body);
+    if (command == 0x0547 && round2_socket_) {
+        // A refresh can activate unsolicited depth pushes. This API only needs
+        // the initial response, so close the stream before another command can
+        // mistake a later push for its solicited response.
+        boost::system::error_code ignored;
+        round2_socket_->close(ignored);
+        round2_socket_.reset();
+    }
     return response;
 }
 

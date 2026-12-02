@@ -5,8 +5,67 @@ server:
 database:
   path: data/cpptdx.duckdb
 
+history_sync:
+  enabled: true
+  # Run after the mainland equity market close, using the machine's local timezone.
+  close_time: "15:10"
+  # Bootstrap each instrument with about one year of daily bars (260 trading days) once.
+  # Set to 0 to disable the one-time historical bootstrap and only collect future daily bars.
+  initial_daily_bars: 260
+  # Pace each verified history upstream independently.
+  request_interval_ms: 500
+  # Use the connected primary and every alternate that passes TDX and daily-bar probes.
+  retry_interval_minutes: 15
+  indices:
+  - market: 1
+    code: "000001"
+  - market: 0
+    code: "399001"
+  - market: 0
+    code: "399006"
+  - market: 1
+    code: "000300"
+
 tdx:
   hosts:
+  # Verified for Round2 handshake and 0x052d daily bars on 2026-11-14.
+  - host: 120.253.221.207
+    port: 7709
+  - host: 111.13.112.206
+    port: 7709
+  - host: 115.238.90.165
+    port: 7709
+  - host: 60.12.136.250
+    port: 7709
+  - host: 120.199.2.123
+    port: 7709
+  - host: 117.149.2.70
+    port: 7709
+  - host: 219.146.254.27
+    port: 7709
+  - host: 221.0.195.48
+    port: 7709
+  - host: 218.98.6.162
+    port: 7709
+  - host: 221.131.136.194
+    port: 7709
+  - host: 210.21.65.136
+    port: 7709
+  - host: 183.236.222.75
+    port: 7709
+  - host: 114.141.177.44
+    port: 7709
+  - host: 123.125.108.103
+    port: 7709
+  - host: 45.116.35.251
+    port: 7709
+  - host: 182.118.8.4
+    port: 7709
+  - host: 42.177.92.37
+    port: 7709
+  - host: 27.151.2.37
+    port: 7709
+  # Keep the prior nodes as final startup fallbacks.
   - host: 180.153.18.170
     port: 7709
   - host: 119.147.212.81

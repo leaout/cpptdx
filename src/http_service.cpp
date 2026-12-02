@@ -3,14 +3,115 @@
 #include "msg/get_block_info.h"
 #include <httplib/httplib.h>
 #include "json/json.hpp"
+#include <boost/asio.hpp>
 #include <algorithm>
 #include <fstream>
 #include <sstream>
 #include <thread>
 #include <chrono>
 #include <cstdlib>
+#include <cstdio>
+#include <functional>
+#include <iostream>
+#include <mutex>
+#include <ctime>
+#include <unordered_set>
 
 namespace cpptdx {
+
+namespace {
+std::uint32_t trade_date_number(const Kline& kline) {
+    const int year = kline.year ? kline.year : static_cast<int>(kline.datetime / 100000000LL);
+    const int month = kline.month ? kline.month : static_cast<int>((kline.datetime / 1000000LL) % 100);
+    const int day = kline.day ? kline.day : static_cast<int>((kline.datetime / 10000LL) % 100);
+    if (year < 1990 || year > 2200 || month < 1 || month > 12 || day < 1 || day > 31) return 0;
+    return static_cast<std::uint32_t>(year * 10000 + month * 100 + day);
+}
+
+std::string trade_date_from_kline(const Kline& kline) {
+    const auto numeric_date = trade_date_number(kline);
+    if (!numeric_date) return {};
+    const auto two_digits = [](std::uint32_t value) {
+        return value < 10 ? "0" + std::to_string(value) : std::to_string(value);
+    };
+    return std::to_string(numeric_date / 10000) + "-" +
+        two_digits((numeric_date / 100) % 100) + "-" + two_digits(numeric_date % 100);
+}
+
+std::tm local_time_now() {
+    const std::time_t now = std::time(nullptr);
+    std::tm value{};
+#ifdef _WIN32
+    localtime_s(&value, &now);
+#else
+    localtime_r(&now, &value);
+#endif
+    return value;
+}
+
+std::uint32_t local_date_number(const std::tm& value) {
+    return static_cast<std::uint32_t>((value.tm_year + 1900) * 10000 + (value.tm_mon + 1) * 100 + value.tm_mday);
+}
+
+bool hq_endpoint_reachable(const std::string& host, const std::string& port,
+                           std::chrono::milliseconds timeout) {
+    boost::system::error_code address_error;
+    const auto address = boost::asio::ip::make_address(host, address_error);
+    if (address_error) return false;
+    int port_number = 0;
+    try {
+        port_number = std::stoi(port);
+    } catch (...) {
+        return false;
+    }
+    if (port_number < 1 || port_number > 65535) return false;
+
+    boost::asio::io_context io;
+    boost::asio::ip::tcp::socket socket(io);
+    boost::asio::steady_timer timer(io);
+    bool connected = false;
+    socket.async_connect(boost::asio::ip::tcp::endpoint(
+                             address, static_cast<unsigned short>(port_number)),
+                         [&](const boost::system::error_code& error) {
+                             connected = !error;
+                             timer.cancel();
+                         });
+    timer.expires_after(timeout);
+    timer.async_wait([&](const boost::system::error_code& error) {
+        if (!error) {
+            boost::system::error_code ignored;
+            socket.close(ignored);
+        }
+    });
+    io.run();
+    return connected;
+}
+
+bool is_a_share_code(Market market, const std::string& code) {
+    if (code.size() != 6 || code.find_first_not_of("0123456789") != std::string::npos) return false;
+    const auto prefix = code.substr(0, 3);
+    if (market == Market::kSZ) {
+        return prefix == "000" || prefix == "001" || prefix == "002" || prefix == "003" ||
+            prefix == "300" || prefix == "301";
+    }
+    return prefix == "600" || prefix == "601" || prefix == "603" || prefix == "605" ||
+        prefix == "688" || prefix == "689";
+}
+
+bool valid_iso_date(const std::string& value) {
+    if (value.size() != 10 || value[4] != '-' || value[7] != '-') return false;
+    const std::string digits = value.substr(0, 4) + value.substr(5, 2) + value.substr(8, 2);
+    if (digits.find_first_not_of("0123456789") != std::string::npos) return false;
+    const int year = std::stoi(value.substr(0, 4));
+    const int month = std::stoi(value.substr(5, 2));
+    const int day = std::stoi(value.substr(8, 2));
+    if (year < 1990 || year > 2200 || month < 1 || month > 12) return false;
+    static const int month_days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int maximum_day = month_days[month - 1];
+    if (month == 2 && (year % 400 == 0 || (year % 4 == 0 && year % 100 != 0))) ++maximum_day;
+    return day >= 1 && day <= maximum_day;
+}
+}  // namespace
 
 HttpServer::HttpServer()
     : running_(false) {
@@ -18,6 +119,12 @@ HttpServer::HttpServer()
     tdx_ex_hq_api_ = create_tdx_ex_hq_api();
     market_store_ = std::make_unique<MarketStore>(Config::get_instance()->database_path);
     server_ = std::make_unique<httplib::Server>();
+    // TDX calls are synchronous and serialized by each API connection. Keep
+    // HTTP concurrency bounded so a slow upstream cannot grow an unbounded
+    // number of waiting request threads.
+    server_->new_task_queue = []() -> httplib::TaskQueue* {
+        return new httplib::ThreadPool(16, 16, 128);
+    };
 }
 
 HttpServer::~HttpServer() {
@@ -32,6 +139,9 @@ void HttpServer::start(const std::string& host, int port) {
         auto config = Config::get_instance();
         for (auto& h : config->tdx_hosts) {
             if (tdx_hq_api_->connect(h.first, h.second)) {
+                hq_primary_host_ = h.first;
+                hq_primary_port_ = h.second;
+                hq_connected_ = true;
                 break;
             }
         }
@@ -42,6 +152,10 @@ void HttpServer::start(const std::string& host, int port) {
             if (tdx_ex_hq_api_->connect(host.first, host.second)) break;
         }
     });
+
+    if (Config::get_instance()->history_sync_enabled) {
+        history_sync_thread_ = std::thread([this]() { history_sync_loop(); });
+    }
 
     setup_routes();
 
@@ -54,11 +168,673 @@ void HttpServer::stop() {
     running_ = false;
     if (server_ && server_->is_running()) server_->stop();
     if (server_thread_.joinable()) server_thread_.join();
+    if (minute_backfill_thread_.joinable()) minute_backfill_thread_.join();
+    if (history_sync_thread_.joinable()) history_sync_thread_.join();
     if (tdx_thread_.joinable()) tdx_thread_.join();
     if (exhq_thread_.joinable()) exhq_thread_.join();
 }
 
+void HttpServer::history_sync_loop() {
+    auto* config = Config::get_instance();
+    std::uint32_t scheduled_date = 0;
+    auto next_attempt = std::chrono::steady_clock::time_point::min();
+    while (running_) {
+        const auto local = local_time_now();
+        const auto date = local_date_number(local);
+        const int minute_of_day = local.tm_hour * 60 + local.tm_min;
+        const int close_minute = config->history_sync_close_hour * 60 + config->history_sync_close_minute;
+        if (date != scheduled_date) {
+            scheduled_date = date;
+            next_attempt = std::chrono::steady_clock::time_point::min();
+        }
+
+        bool manual_backfill_pending = false;
+        {
+            std::lock_guard<std::mutex> lock(history_sync_control_mutex_);
+            manual_backfill_pending = history_sync_manual_backfill_pending_;
+        }
+        const bool is_weekday = local.tm_wday >= 1 && local.tm_wday <= 5;
+        const bool after_close = minute_of_day >= close_minute;
+        const bool storage_ready = config->history_sync_enabled && market_store_ && market_store_->available();
+
+        if (storage_ready && manual_backfill_pending) {
+            if (!is_weekday || !after_close) {
+                std::lock_guard<std::mutex> lock(history_sync_status_mutex_);
+                history_sync_runtime_state_ = "queued";
+                history_sync_runtime_message_ = "one-year backfill is queued until after market close on a weekday";
+            } else if (!hq_connected_) {
+                std::lock_guard<std::mutex> lock(history_sync_status_mutex_);
+                history_sync_runtime_state_ = "waiting_for_connection";
+                history_sync_runtime_message_ = "one-year backfill is queued while HQ reconnects";
+            } else {
+                bool claimed = false;
+                {
+                    std::lock_guard<std::mutex> lock(history_sync_control_mutex_);
+                    if (history_sync_manual_backfill_pending_ && !history_sync_run_active_) {
+                        history_sync_manual_backfill_pending_ = false;
+                        history_sync_run_active_ = true;
+                        claimed = true;
+                    }
+                }
+                if (claimed) {
+                    next_attempt = std::chrono::steady_clock::now() +
+                        std::chrono::minutes(config->history_sync_retry_interval_minutes);
+                    if (market_store_->reset_history_backfill_progress(date)) {
+                        run_history_sync(date);
+                    } else {
+                        std::lock_guard<std::mutex> lock(history_sync_status_mutex_);
+                        history_sync_runtime_state_ = "partial";
+                        history_sync_runtime_message_ = "could not reset backfill progress; no history was requested";
+                    }
+                    std::lock_guard<std::mutex> lock(history_sync_control_mutex_);
+                    history_sync_run_active_ = false;
+                }
+            }
+        } else if (storage_ready && is_weekday && after_close) {
+            if (market_store_->history_sync_date_complete(date)) {
+                std::lock_guard<std::mutex> lock(history_sync_status_mutex_);
+                history_sync_runtime_state_ = "completed";
+                history_sync_runtime_date_ = date;
+            } else if (!hq_connected_) {
+                std::lock_guard<std::mutex> lock(history_sync_status_mutex_);
+                history_sync_runtime_state_ = "waiting_for_connection";
+                history_sync_runtime_message_ = "HQ is not connected; will retry automatically";
+            } else if (minute_of_day >= 22 * 60) {
+                const auto persisted = market_store_->get_history_sync_status();
+                const bool run_today = persisted.value("trade_date", 0U) == date;
+                if (!run_today) {
+                    // If the service was offline at the scheduled time, still catch up after close.
+                    bool claimed = false;
+                    {
+                        std::lock_guard<std::mutex> lock(history_sync_control_mutex_);
+                        if (!history_sync_run_active_ && !history_sync_manual_backfill_pending_) {
+                            history_sync_run_active_ = true;
+                            claimed = true;
+                        }
+                    }
+                    if (claimed) {
+                        run_history_sync(date);
+                        std::lock_guard<std::mutex> lock(history_sync_control_mutex_);
+                        history_sync_run_active_ = false;
+                    }
+                } else {
+                    const auto total = persisted.value("total", 0U);
+                    const auto completed = persisted.value("completed", 0U);
+                    const auto failed = persisted.value("failed", 0U) + 1;
+                    const std::string message = "retry window ended; unprocessed instruments remain";
+                    market_store_->update_history_sync_run(date, "partial_final", total, completed, failed, message);
+                    std::lock_guard<std::mutex> lock(history_sync_status_mutex_);
+                    history_sync_runtime_state_ = "partial_final";
+                    history_sync_runtime_message_ = message;
+                    history_sync_runtime_date_ = date;
+                    history_sync_runtime_total_ = total;
+                    history_sync_runtime_completed_ = completed;
+                    history_sync_runtime_failed_ = failed;
+                }
+            } else if (std::chrono::steady_clock::now() >= next_attempt) {
+                next_attempt = std::chrono::steady_clock::now() +
+                    std::chrono::minutes(config->history_sync_retry_interval_minutes);
+                bool claimed = false;
+                {
+                    std::lock_guard<std::mutex> lock(history_sync_control_mutex_);
+                    if (!history_sync_run_active_ && !history_sync_manual_backfill_pending_) {
+                        history_sync_run_active_ = true;
+                        claimed = true;
+                    }
+                }
+                if (claimed) {
+                    run_history_sync(date);
+                    std::lock_guard<std::mutex> lock(history_sync_control_mutex_);
+                    history_sync_run_active_ = false;
+                }
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(30));
+    }
+}
+
+void HttpServer::run_history_sync(std::uint32_t trade_date) {
+    const auto config = Config::get_instance();
+    auto set_runtime = [this, trade_date](const std::string& state, const std::string& message,
+                                          std::uint32_t total, std::uint32_t completed,
+                                          std::uint32_t failed) {
+        std::lock_guard<std::mutex> lock(history_sync_status_mutex_);
+        history_sync_runtime_state_ = state;
+        history_sync_runtime_message_ = message;
+        history_sync_runtime_date_ = trade_date;
+        history_sync_runtime_total_ = total;
+        history_sync_runtime_completed_ = completed;
+        history_sync_runtime_failed_ = failed;
+    };
+    auto with_hq_gate = [this](auto&& operation) {
+        if (!running_ || !hq_request_gate_.acquire_for(std::chrono::seconds(5))) return false;
+        struct GateRelease {
+            RequestGate* gate;
+            ~GateRelease() { gate->release(); }
+        } release{&hq_request_gate_};
+        try {
+            operation();
+            return true;
+        } catch (const std::exception& error) {
+            std::clog << "history_sync request exception: " << error.what() << std::endl;
+            return false;
+        } catch (...) {
+            std::clog << "history_sync request failed with unknown exception" << std::endl;
+            return false;
+        }
+    };
+    auto throttle = [&]() {
+        if (config->history_sync_request_interval_ms > 0 && running_) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(config->history_sync_request_interval_ms));
+        }
+    };
+
+    {
+        std::lock_guard<std::mutex> lock(history_sync_status_mutex_);
+        history_sync_runtime_upstreams_ = 0;
+    }
+    set_runtime("checking_market_data", "checking whether today's index bar is available", 0, 0, 0);
+    std::vector<Kline> index_probe;
+    if (!with_hq_gate([&]() {
+            index_probe = tdx_hq_api_->get_index_bars(Category::kDayK, Market::kSH, "000001", 0, 1);
+        })) {
+        market_store_->update_history_sync_run(trade_date, "partial", 0, 0, 1, "could not acquire HQ request gate");
+        set_runtime("partial", "could not acquire HQ request gate", 0, 0, 1);
+        return;
+    }
+    throttle();
+    if (index_probe.empty()) {
+        market_store_->update_history_sync_run(trade_date, "partial", 0, 0, 1, "index daily bar request returned no rows");
+        set_runtime("partial", "index daily bar request returned no rows; will retry", 0, 0, 1);
+        return;
+    }
+    const auto index_bar_date = trade_date_number(index_probe.front());
+    if (index_bar_date < trade_date) {
+        const auto local = local_time_now();
+        const bool retry_expired = local.tm_hour >= 20;
+        const auto state = retry_expired ? "no_trade_data" : "waiting_for_close_data";
+        const auto message = retry_expired
+            ? "no index daily bar for this date after waiting until 20:00"
+            : "upstream has not published today's index daily bar; retrying later";
+        market_store_->update_history_sync_run(trade_date, state, 0, 0, 0, message);
+        set_runtime(state, message, 0, 0, 0);
+        return;
+    }
+    market_store_->save_index_klines(Market::kSH, Category::kDayK, "000001", index_probe);
+
+    struct MarketWork {
+        Market market;
+        std::vector<SecurityInfo> securities;
+        std::unordered_set<std::string> done;
+        std::unordered_set<std::string> backfilled;
+        bool available = true;
+    };
+    std::vector<MarketWork> markets;
+    std::uint32_t failed = 0;
+    for (const auto market : {Market::kSZ, Market::kSH}) {
+        MarketWork work;
+        work.market = market;
+        std::size_t remote_count = 0;
+        if (!with_hq_gate([&]() { remote_count = tdx_hq_api_->get_security_count(market); })) {
+            work.available = false;
+            ++failed;
+            markets.push_back(std::move(work));
+            continue;
+        }
+        throttle();
+        if (remote_count == 0) {
+            work.available = false;
+            ++failed;
+            markets.push_back(std::move(work));
+            continue;
+        }
+
+        const auto cached_count = market_store_->get_security_count(market);
+        if (cached_count >= remote_count) {
+            work.securities = market_store_->get_security_list(market, 0,
+                static_cast<std::uint32_t>(std::min<std::size_t>(remote_count, 65535)));
+        }
+        if (work.securities.size() < remote_count) {
+            work.securities.clear();
+            for (std::uint32_t start = 0; start < remote_count && start <= 65535; start += 1000) {
+                std::vector<SecurityInfo> page;
+                const bool fetched = with_hq_gate([&]() {
+                    page = tdx_hq_api_->get_security_list(market, static_cast<unsigned short>(start));
+                });
+                if (!fetched) {
+                    work.available = false;
+                    ++failed;
+                    break;
+                }
+                throttle();
+                if (page.empty()) break;
+                market_store_->save_security_list(market, start, page);
+                work.securities.insert(work.securities.end(), page.begin(), page.end());
+                if (page.size() < 1000) break;
+            }
+        }
+        if (work.securities.empty()) {
+            work.available = false;
+            ++failed;
+        } else if (work.securities.size() < remote_count) {
+            work.available = false;
+            ++failed;
+        }
+        for (const auto& code : market_store_->get_history_sync_done_codes(trade_date, market)) {
+            work.done.insert(code);
+        }
+        if (config->history_sync_initial_daily_bars > 0) {
+            for (const auto& code : market_store_->get_history_backfill_done_codes(market)) {
+                work.backfilled.insert(code);
+            }
+        }
+        markets.push_back(std::move(work));
+    }
+
+    std::uint32_t total = static_cast<std::uint32_t>(config->history_sync_indices.size());
+    for (const auto& work : markets) {
+        total += static_cast<std::uint32_t>(std::count_if(work.securities.begin(), work.securities.end(),
+            [&work](const SecurityInfo& security) { return is_a_share_code(work.market, security.code); }));
+    }
+    std::uint32_t completed = 0;
+    for (const auto& work : markets) {
+        for (const auto& security : work.securities) {
+            if (is_a_share_code(work.market, security.code) && work.done.count(security.code)) ++completed;
+        }
+    }
+    for (const auto& [market_id, code] : config->history_sync_indices) {
+        const auto market = static_cast<Market>(market_id);
+        const auto done = market_store_->get_history_sync_done_codes(trade_date, market);
+        if (std::find(done.begin(), done.end(), "index:" + code) != done.end()) ++completed;
+    }
+    market_store_->prune_history_sync_items(trade_date);
+    market_store_->update_history_sync_run(trade_date, "running", total, completed, failed,
+                                           "daily bar sync is in progress");
+    set_runtime("running", "saving daily bars into DuckDB", total, completed, failed);
+
+    struct HistoryTask {
+        Market market;
+        std::string code;
+        bool index_asset = false;
+        bool backfilled = false;
+    };
+    struct HistoryClient {
+        std::string host;
+        std::string port;
+        std::shared_ptr<TdxHqApi> api;
+        bool primary = false;
+    };
+
+    std::vector<HistoryTask> tasks;
+    std::unordered_set<std::string> scheduled;
+    for (const auto& work : markets) {
+        if (!work.available) continue;
+        for (const auto& security : work.securities) {
+            if (!is_a_share_code(work.market, security.code) || work.done.count(security.code)) continue;
+            const auto key = std::to_string(static_cast<unsigned int>(work.market)) + ":" + security.code;
+            if (scheduled.insert(key).second) {
+                tasks.push_back({work.market, security.code, false,
+                                 work.backfilled.count(security.code) != 0});
+            }
+        }
+    }
+    for (const auto& [market_id, code] : config->history_sync_indices) {
+        const auto market = static_cast<Market>(market_id);
+        const std::string stored_code = "index:" + code;
+        const auto done = market_store_->get_history_sync_done_codes(trade_date, market);
+        if (std::find(done.begin(), done.end(), stored_code) != done.end()) continue;
+        const auto key = std::to_string(market_id) + ":" + stored_code;
+        if (!scheduled.insert(key).second) continue;
+        bool backfilled = false;
+        if (config->history_sync_initial_daily_bars > 0) {
+            const auto completed_backfills = market_store_->get_history_backfill_done_codes(market);
+            backfilled = std::find(completed_backfills.begin(), completed_backfills.end(), stored_code) !=
+                         completed_backfills.end();
+        }
+        tasks.push_back({market, code, true, backfilled});
+    }
+
+    std::vector<HistoryClient> clients;
+    std::unordered_set<std::string> tried_hosts;
+    if (hq_connected_ && !hq_primary_host_.empty() && tdx_hq_api_) {
+        const auto primary_key = hq_primary_host_ + ":" + hq_primary_port_;
+        tried_hosts.insert(primary_key);
+        clients.push_back({hq_primary_host_, hq_primary_port_, tdx_hq_api_, true});
+        std::clog << "history_sync enabled primary upstream host=" << primary_key << std::endl;
+    }
+    for (const auto& endpoint : config->tdx_hosts) {
+        if (!running_ || tasks.empty()) break;
+        if (endpoint.first == hq_primary_host_ && endpoint.second == hq_primary_port_) continue;
+        const auto host_key = endpoint.first + ":" + endpoint.second;
+        if (!tried_hosts.insert(host_key).second) continue;
+        if (!hq_endpoint_reachable(endpoint.first, endpoint.second, std::chrono::seconds(2))) {
+            std::clog << "history_sync excluded unreachable upstream host=" << host_key << std::endl;
+            continue;
+        }
+
+        auto api = create_tdx_hq_api();
+        bool connected = false;
+        std::vector<Kline> probe;
+        try {
+            connected = api->connect(endpoint.first, endpoint.second);
+            if (connected) {
+                probe = api->get_security_bars(Category::kDayK, Market::kSZ, "000001", 0, 1);
+            }
+        } catch (const std::exception& error) {
+            std::clog << "history_sync upstream probe failed host=" << host_key
+                      << " error=" << error.what() << std::endl;
+        } catch (...) {
+            std::clog << "history_sync upstream probe failed host=" << host_key << std::endl;
+        }
+        const bool valid_probe = connected && !probe.empty() && std::all_of(probe.begin(), probe.end(),
+            [trade_date](const Kline& bar) {
+                const auto date = trade_date_number(bar);
+                return date >= 19900101 && date <= trade_date;
+            });
+        if (!valid_probe) {
+            std::clog << "history_sync excluded unverified upstream host=" << host_key << std::endl;
+            continue;
+        }
+        std::clog << "history_sync enabled upstream host=" << host_key << std::endl;
+        clients.push_back({endpoint.first, endpoint.second, std::move(api), false});
+    }
+    if (clients.empty()) {
+        clients.push_back({hq_primary_host_, hq_primary_port_, tdx_hq_api_, true});
+    }
+    {
+        std::lock_guard<std::mutex> lock(history_sync_status_mutex_);
+        history_sync_runtime_upstreams_ = static_cast<std::uint32_t>(clients.size());
+    }
+    std::clog << "history_sync parallel_workers=" << std::min(clients.size(), tasks.size())
+              << " verified_upstreams=" << clients.size() << std::endl;
+
+    std::atomic<std::uint32_t> completed_count{completed};
+    std::atomic<std::uint32_t> failed_count{failed};
+    std::atomic<std::uint32_t> processed_since_update{0};
+    std::mutex progress_update_mutex;
+    auto update_progress = [&]() {
+        const auto done = completed_count.load();
+        const auto errors = failed_count.load();
+        market_store_->update_history_sync_run(trade_date, "running", total, done, errors,
+                                               "daily bar sync is in progress");
+        set_runtime("running", "saving daily bars into DuckDB", total, done, errors);
+    };
+    auto note_processed = [&]() {
+        if (processed_since_update.fetch_add(1) + 1 < 50) return;
+        std::lock_guard<std::mutex> lock(progress_update_mutex);
+        const auto pending = processed_since_update.exchange(0);
+        if (pending >= 50) update_progress();
+        else processed_since_update.fetch_add(pending);
+    };
+    auto process_asset = [&](const HistoryTask& task, HistoryClient& client) {
+        if (!running_) return;
+        const std::string stored_code = task.index_asset ? "index:" + task.code : task.code;
+        const bool do_backfill = config->history_sync_initial_daily_bars > 0 && !task.backfilled;
+        const auto local_latest_date = task.index_asset
+            ? market_store_->get_latest_index_daily_date(task.market, task.code)
+            : market_store_->get_latest_daily_date(task.market, task.code);
+        if (!do_backfill && local_latest_date >= trade_date) {
+            if (market_store_->mark_history_sync_item(trade_date, task.market, stored_code, true, local_latest_date))
+                completed_count.fetch_add(1);
+            else
+                failed_count.fetch_add(1);
+            note_processed();
+            return;
+        }
+
+        const auto requested = static_cast<unsigned short>(
+            do_backfill ? config->history_sync_initial_daily_bars : 1);
+        std::vector<Kline> bars;
+        auto request_bars = [&]() {
+            if (task.index_asset) {
+                bars = client.api->get_index_bars(Category::kDayK, task.market, task.code, 0, requested);
+            } else {
+                bars = client.api->get_security_bars(Category::kDayK, task.market, task.code, 0, requested);
+            }
+        };
+        bool fetched = false;
+        if (client.primary) {
+            fetched = with_hq_gate(request_bars);
+        } else {
+            try {
+                request_bars();
+                fetched = true;
+            } catch (const std::exception& error) {
+                std::clog << "history_sync request exception host=" << client.host
+                          << " code=" << task.code << " error=" << error.what() << std::endl;
+            } catch (...) {
+                std::clog << "history_sync request failed host=" << client.host
+                          << " code=" << task.code << std::endl;
+            }
+        }
+        throttle();
+        std::uint32_t latest_bar_date = 0;
+        for (const auto& bar : bars) latest_bar_date = std::max(latest_bar_date, trade_date_number(bar));
+        const bool bars_valid = !bars.empty() && std::all_of(bars.begin(), bars.end(),
+            [trade_date](const Kline& bar) {
+                const auto date = trade_date_number(bar);
+                return date >= 19900101 && date <= trade_date;
+            });
+        bool ok = fetched && bars_valid;
+        if (fetched && !bars.empty() && !bars_valid) {
+            std::clog << "history_sync rejected invalid daily bars market=" << static_cast<int>(task.market)
+                      << " code=" << task.code << " requested=" << requested << std::endl;
+        }
+        if (ok) {
+            ok = task.index_asset
+                ? market_store_->save_index_klines(task.market, Category::kDayK, task.code, bars)
+                : market_store_->save_klines(task.market, Category::kDayK, task.code, bars);
+        }
+        if (do_backfill && !market_store_->mark_history_backfill_item(task.market, stored_code,
+                                                                       ok, latest_bar_date)) {
+            ok = false;
+        }
+        const bool saved_item = market_store_->mark_history_sync_item(trade_date, task.market, stored_code,
+                                                                       ok, latest_bar_date);
+        if (saved_item && ok) completed_count.fetch_add(1);
+        else failed_count.fetch_add(1);
+        note_processed();
+    };
+
+    std::atomic<std::size_t> next_task{0};
+    std::vector<std::thread> workers;
+    const auto worker_count = std::min(clients.size(), tasks.size());
+    workers.reserve(worker_count);
+    for (std::size_t worker_index = 0; worker_index < worker_count; ++worker_index) {
+        workers.emplace_back([&, worker_index]() {
+            auto& client = clients[worker_index];
+            while (running_) {
+                const auto task_index = next_task.fetch_add(1);
+                if (task_index >= tasks.size()) break;
+                process_asset(tasks[task_index], client);
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+
+    const auto final_completed = completed_count.load();
+    const auto final_failed = failed_count.load();
+    const bool interrupted = !running_;
+    const auto state = (final_failed == 0 && !interrupted) ? "completed" : "partial";
+    const std::string message = interrupted ? "service shutdown interrupted the sync; completed items will be skipped on restart"
+        : (final_failed == 0 ? "daily bars saved" : "some requests or DuckDB writes failed; failed instruments will be retried");
+    market_store_->update_history_sync_run(trade_date, state, total, final_completed, final_failed, message);
+    set_runtime(state, message, total, final_completed, final_failed);
+    std::clog << "history_sync date=" << trade_date << " state=" << state << " total=" << total
+              << " completed=" << final_completed << " failed=" << final_failed << std::endl;
+}
+
+void HttpServer::run_minute_backfill(const MinuteTargets& targets) {
+    for (const auto& [symbol, dates] : targets) {
+        if (!running_) break;
+        const auto market = symbol.substr(7) == "SH" ? Market::kSH : Market::kSZ;
+        const auto code = symbol.substr(0, 6);
+        const auto category = Category::k5Minute;
+        auto missing = dates;
+        std::string error;
+        try {
+            auto check_local = [&]() {
+                std::map<std::string, std::set<long long>> bars_by_date;
+                for (unsigned offset = 0; running_ && offset <= 65535; offset += 800) {
+                    const auto page = market_store_->get_klines(market, category, code, 800, offset);
+                    for (const auto& bar : page) {
+                        const auto day = trade_date_from_kline(bar);
+                        if (missing.count(day)) bars_by_date[day].insert(bar.datetime);
+                    }
+                    if (page.size() < 800 || trade_date_from_kline(page.back()) < *missing.begin()) break;
+                }
+                for (const auto& [day, stamps] : bars_by_date) {
+                    if (stamps.size() == 48) missing.erase(day);
+                }
+            };
+            check_local();
+            if (!missing.empty()) {
+                for (unsigned offset = 0; running_ && offset <= 65535; offset += 800) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                    if (!running_) break;
+                    if (!hq_request_gate_.acquire_for(std::chrono::seconds(5))) {
+                        throw std::runtime_error("HQ request timed out");
+                    }
+                    std::vector<Kline> page;
+                    {
+                        struct Release {
+                            RequestGate& gate;
+                            ~Release() { gate.release(); }
+                        } release{hq_request_gate_};
+                        page = tdx_hq_api_->get_security_bars(category, market, code, offset, 800);
+                    }
+                    if (page.empty()) break;
+                    std::vector<Kline> selected;
+                    std::string oldest = "9999";
+                    for (const auto& bar : page) {
+                        auto day = trade_date_from_kline(bar);
+                        if (day.empty()) continue;
+                        oldest = std::min(oldest, day);
+                        if (missing.count(day)) selected.push_back(bar);
+                    }
+                    if (!selected.empty() && !market_store_->save_klines(market, category, code, selected)) {
+                        throw std::runtime_error("DuckDB write failed");
+                    }
+                    if (page.size() < 800 || oldest < *missing.begin()) break;
+                }
+                check_local();
+            }
+        } catch (const std::exception& e) {
+            error = e.what();
+        }
+        std::lock_guard<std::mutex> lock(minute_backfill_mutex_);
+        auto& status = minute_backfill_status_;
+        status["processed"] = status["processed"].get<unsigned>() + 1;
+        status["covered_pairs"] = status["covered_pairs"].get<unsigned>() + dates.size() - missing.size();
+        for (const auto& date : missing) {
+            status["unverified"].push_back({{"stock_code", symbol}, {"date", date}});
+        }
+        if (!error.empty()) status["errors"].push_back({{"stock_code", symbol}, {"message", error}});
+    }
+    std::lock_guard<std::mutex> lock(minute_backfill_mutex_);
+    minute_backfill_status_["state"] = !running_ ? "interrupted" :
+        (minute_backfill_status_["unverified"].empty() ? "completed" : "partial");
+}
+
 void HttpServer::setup_routes() {
+    server_->Get("/api/history-sync/5m/status", [this](const httplib::Request&, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(minute_backfill_mutex_);
+        res.set_content(minute_backfill_status_.dump(), "application/json");
+    });
+    server_->Post("/api/history-sync/5m/backfill", [this](const httplib::Request& req, httplib::Response& res) {
+        MinuteTargets targets;
+        std::size_t count = 0;
+        try {
+            if (req.body.size() > 2000000) throw std::invalid_argument("Manifest exceeds 2 MB");
+            const auto body = nlohmann::json::parse(req.body);
+            for (const auto* key : {"empty_entry_tapes", "missing_exit_tapes"}) {
+                const auto& items = body.at(key);
+                if (!items.is_array()) throw std::invalid_argument("Expected an array");
+                for (const auto& item : items) {
+                    const auto symbol = item.at("stock_code").get<std::string>();
+                    const auto day = item.at("date").get<std::string>();
+                    if (symbol.size() != 9 || symbol.substr(0, 6).find_first_not_of("0123456789") != std::string::npos ||
+                        (symbol.substr(6) != ".SH" && symbol.substr(6) != ".SZ") || !valid_iso_date(day)) {
+                        throw std::invalid_argument("Invalid stock code or date");
+                    }
+                    count += targets[symbol].insert(day).second;
+                }
+            }
+            if (count == 0 || count > 10000) throw std::invalid_argument("Expected 1 to 10000 distinct targets");
+        } catch (const std::exception& e) {
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", e.what()}}.dump(), "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(minute_backfill_mutex_);
+        if (!running_ || !market_store_ || !market_store_->available()) {
+            res.status = 503;
+            res.set_content(R"({"error":"storage_unavailable"})", "application/json");
+            return;
+        }
+        if (minute_backfill_status_["state"] == "running") {
+            res.status = 409;
+        } else {
+            if (minute_backfill_thread_.joinable()) minute_backfill_thread_.join();
+            minute_backfill_status_ = {{"state", "running"}, {"symbols", targets.size()},
+                {"target_pairs", count}, {"processed", 0}, {"covered_pairs", 0},
+                {"unverified", nlohmann::json::array()}, {"errors", nlohmann::json::array()}};
+            try {
+                minute_backfill_thread_ = std::thread([this, targets = std::move(targets)] {
+                    run_minute_backfill(targets);
+                });
+                res.status = 202;
+            } catch (const std::system_error&) {
+                minute_backfill_status_["state"] = "failed";
+                res.status = 503;
+            }
+        }
+        res.set_content(minute_backfill_status_.dump(), "application/json");
+    });
+    const auto register_gated_get = [this](RequestGate& gate, const char* upstream,
+                                            const char* path, httplib::Server::Handler handler,
+                                            std::function<bool(const httplib::Request&,
+                                                               httplib::Response&)> fast_path) {
+        auto* gate_ptr = &gate;
+        server_->Get(path, [gate_ptr, upstream, handler = std::move(handler),
+                            fast_path = std::move(fast_path)](
+                                  const httplib::Request& req, httplib::Response& res) {
+            if (fast_path && fast_path(req, res)) return;
+
+            const auto started = std::chrono::steady_clock::now();
+            if (!gate_ptr->acquire_for(std::chrono::seconds(20))) {
+                res.status = 503;
+                res.set_header("Retry-After", "2");
+                res.set_content(std::string("{\"error\":\"upstream_busy\",\"upstream\":\"") +
+                                    upstream + "\"}",
+                                "application/json");
+                return;
+            }
+            struct GateRelease {
+                RequestGate* gate;
+                ~GateRelease() { gate->release(); }
+            } release{gate_ptr};
+
+            handler(req, res);
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started).count();
+            if (elapsed >= 1000) {
+                std::clog << "slow_http upstream=" << upstream << " path=" << req.path
+                          << " client=" << req.remote_addr
+                          << " ua=" << req.get_header_value("User-Agent")
+                          << " elapsed_ms=" << elapsed << " status=" << res.status << std::endl;
+            }
+        });
+    };
+    const auto register_hq_get = [this, &register_gated_get](
+                                     const char* path, httplib::Server::Handler handler) {
+        register_gated_get(hq_request_gate_, "hq", path, std::move(handler), {});
+    };
+    const auto register_exhq_get = [this, &register_gated_get](
+                                       const char* path, httplib::Server::Handler handler) {
+        register_gated_get(exhq_request_gate_, "exhq", path, std::move(handler), {});
+    };
+
     const auto serve_test_page = [](const httplib::Request&, httplib::Response& res) {
         for (const auto& path : {std::string("web/index.html"), std::string("../web/index.html")}) {
             std::ifstream page(path, std::ios::binary);
@@ -74,7 +850,7 @@ void HttpServer::setup_routes() {
     server_->Get("/", serve_test_page);
     server_->Get("/test", serve_test_page);
 
-    server_->Get("/api/securities/count", [this](const httplib::Request& req, httplib::Response& res) {
+    register_hq_get("/api/securities/count", [this](const httplib::Request& req, httplib::Response& res) {
         handle_get_security_count(req, res);
     });
     server_->Get("/api/local/securities/count", [this](const httplib::Request& req, httplib::Response& res) {
@@ -96,13 +872,77 @@ void HttpServer::setup_routes() {
         nlohmann::json status = {{"backend", "duckdb"}, {"available", market_store_ && market_store_->available()}};
         res.set_content(status.dump(), "application/json");
     });
-    server_->Get("/api/exhq/markets", [this](const httplib::Request& req, httplib::Response& res) {
+    const auto history_sync_status = [this]() {
+        const auto config = Config::get_instance();
+        nlohmann::json runtime;
+        bool manual_backfill_pending = false;
+        {
+            std::lock_guard<std::mutex> lock(history_sync_control_mutex_);
+            manual_backfill_pending = history_sync_manual_backfill_pending_;
+        }
+        {
+            std::lock_guard<std::mutex> lock(history_sync_status_mutex_);
+            runtime = {{"state", history_sync_runtime_state_},
+                {"message", history_sync_runtime_message_}, {"trade_date", history_sync_runtime_date_},
+                {"total", history_sync_runtime_total_}, {"completed", history_sync_runtime_completed_},
+                {"failed", history_sync_runtime_failed_},
+                {"active_upstreams", history_sync_runtime_upstreams_},
+                {"manual_backfill_pending", manual_backfill_pending}};
+        }
+        return nlohmann::json{
+            {"enabled", config->history_sync_enabled},
+            {"close_time", std::to_string(config->history_sync_close_hour) + ":" +
+                (config->history_sync_close_minute < 10 ? "0" : "") + std::to_string(config->history_sync_close_minute)},
+            {"initial_daily_bars", config->history_sync_initial_daily_bars},
+            {"request_interval_ms", config->history_sync_request_interval_ms},
+            {"retry_interval_minutes", config->history_sync_retry_interval_minutes},
+            {"connected", hq_connected_.load()},
+            {"runtime", runtime},
+            {"last_run", market_store_ ? market_store_->get_history_sync_status() : nlohmann::json{{"available", false}}}
+        };
+    };
+    server_->Get("/api/storage/inventory", [this, history_sync_status](const httplib::Request&, httplib::Response& res) {
+        auto inventory = market_store_ ? market_store_->get_data_inventory() : nlohmann::json::object();
+        inventory["backend"] = "duckdb";
+        inventory["available"] = market_store_ && market_store_->available();
+        inventory["database_path"] = Config::get_instance()->database_path;
+        inventory["history_sync"] = history_sync_status();
+        res.set_content(inventory.dump(), "application/json");
+    });
+    server_->Get("/api/history-sync/status", [history_sync_status](const httplib::Request&, httplib::Response& res) {
+        res.set_content(history_sync_status().dump(), "application/json");
+    });
+    server_->Post("/api/history-sync/backfill", [this](const httplib::Request&, httplib::Response& res) {
+        const auto* config = Config::get_instance();
+        if (!running_ || !config->history_sync_enabled || !market_store_ ||
+            !market_store_->available() || !history_sync_thread_.joinable()) {
+            res.status = 503;
+            res.set_content("{\"error\":\"history sync or DuckDB is unavailable\"}", "application/json");
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(history_sync_control_mutex_);
+            if (history_sync_run_active_ || history_sync_manual_backfill_pending_) {
+                res.status = 409;
+                res.set_content("{\"error\":\"history sync is already running or queued\"}", "application/json");
+                return;
+            }
+            history_sync_manual_backfill_pending_ = true;
+        }
+        res.status = 202;
+        res.set_content(nlohmann::json{
+            {"accepted", true},
+            {"daily_bars", config->history_sync_initial_daily_bars},
+            {"message", "one-year backfill queued; it will start after market close on a weekday"}
+        }.dump(), "application/json");
+    });
+    register_exhq_get("/api/exhq/markets", [this](const httplib::Request& req, httplib::Response& res) {
         handle_exhq(req, res, 0);
     });
-    server_->Get("/api/exhq/instruments/count", [this](const httplib::Request& req, httplib::Response& res) {
+    register_exhq_get("/api/exhq/instruments/count", [this](const httplib::Request& req, httplib::Response& res) {
         handle_exhq(req, res, 1);
     });
-    server_->Get("/api/exhq/instruments", [this](const httplib::Request& req, httplib::Response& res) {
+    register_exhq_get("/api/exhq/instruments", [this](const httplib::Request& req, httplib::Response& res) {
         handle_exhq(req, res, 2);
     });
     server_->Get("/api/local/exhq/markets", [this](const httplib::Request& req, httplib::Response& res) {
@@ -114,28 +954,28 @@ void HttpServer::setup_routes() {
     server_->Get("/api/local/exhq/instruments", [this](const httplib::Request& req, httplib::Response& res) {
         handle_exhq(req, res, 5);
     });
-    server_->Get("/api/exhq/quote", [this](const httplib::Request& req, httplib::Response& res) {
+    register_exhq_get("/api/exhq/quote", [this](const httplib::Request& req, httplib::Response& res) {
         handle_exhq(req, res, 6);
     });
-    server_->Get("/api/exhq/quote-list", [this](const httplib::Request& req, httplib::Response& res) {
+    register_exhq_get("/api/exhq/quote-list", [this](const httplib::Request& req, httplib::Response& res) {
         handle_exhq(req, res, 7);
     });
-    server_->Get("/api/exhq/bars", [this](const httplib::Request& req, httplib::Response& res) {
+    register_exhq_get("/api/exhq/bars", [this](const httplib::Request& req, httplib::Response& res) {
         handle_exhq(req, res, 8);
     });
-    server_->Get("/api/exhq/bars/range", [this](const httplib::Request& req, httplib::Response& res) {
+    register_exhq_get("/api/exhq/bars/range", [this](const httplib::Request& req, httplib::Response& res) {
         handle_exhq(req, res, 9);
     });
-    server_->Get("/api/exhq/minute", [this](const httplib::Request& req, httplib::Response& res) {
+    register_exhq_get("/api/exhq/minute", [this](const httplib::Request& req, httplib::Response& res) {
         handle_exhq(req, res, 10);
     });
-    server_->Get("/api/exhq/history/minute", [this](const httplib::Request& req, httplib::Response& res) {
+    register_exhq_get("/api/exhq/history/minute", [this](const httplib::Request& req, httplib::Response& res) {
         handle_exhq(req, res, 11);
     });
-    server_->Get("/api/exhq/transactions", [this](const httplib::Request& req, httplib::Response& res) {
+    register_exhq_get("/api/exhq/transactions", [this](const httplib::Request& req, httplib::Response& res) {
         handle_exhq(req, res, 12);
     });
-    server_->Get("/api/exhq/history/transactions", [this](const httplib::Request& req, httplib::Response& res) {
+    register_exhq_get("/api/exhq/history/transactions", [this](const httplib::Request& req, httplib::Response& res) {
         handle_exhq(req, res, 13);
     });
     server_->Get("/api/local/exhq/quote", [this](const httplib::Request& req, httplib::Response& res) {
@@ -163,22 +1003,22 @@ void HttpServer::setup_routes() {
         handle_exhq(req, res, 21);
     });
 
-    server_->Get("/api/minute", [this](const httplib::Request& req, httplib::Response& res) {
+    register_hq_get("/api/minute", [this](const httplib::Request& req, httplib::Response& res) {
         handle_intraday_data(req, res, 0);
     });
-    server_->Get("/api/history/minute", [this](const httplib::Request& req, httplib::Response& res) {
+    register_hq_get("/api/history/minute", [this](const httplib::Request& req, httplib::Response& res) {
         handle_intraday_data(req, res, 1);
     });
-    server_->Get("/api/transactions", [this](const httplib::Request& req, httplib::Response& res) {
+    register_hq_get("/api/transactions", [this](const httplib::Request& req, httplib::Response& res) {
         handle_intraday_data(req, res, 2);
     });
-    server_->Get("/api/history/transactions", [this](const httplib::Request& req, httplib::Response& res) {
+    register_hq_get("/api/history/transactions", [this](const httplib::Request& req, httplib::Response& res) {
         handle_intraday_data(req, res, 3);
     });
-    server_->Get("/api/company/category", [this](const httplib::Request& req, httplib::Response& res) {
+    register_hq_get("/api/company/category", [this](const httplib::Request& req, httplib::Response& res) {
         handle_company_info(req, res, false, false);
     });
-    server_->Get("/api/company/content", [this](const httplib::Request& req, httplib::Response& res) {
+    register_hq_get("/api/company/content", [this](const httplib::Request& req, httplib::Response& res) {
         handle_company_info(req, res, true, false);
     });
     server_->Get("/api/local/company/category", [this](const httplib::Request& req, httplib::Response& res) {
@@ -187,7 +1027,7 @@ void HttpServer::setup_routes() {
     server_->Get("/api/local/company/content", [this](const httplib::Request& req, httplib::Response& res) {
         handle_company_info(req, res, true, true);
     });
-    server_->Get("/api/xdxr", [this](const httplib::Request& req, httplib::Response& res) {
+    register_hq_get("/api/xdxr", [this](const httplib::Request& req, httplib::Response& res) {
         handle_xdxr_info(req, res, false);
     });
     server_->Get("/api/local/xdxr", [this](const httplib::Request& req, httplib::Response& res) {
@@ -206,19 +1046,19 @@ void HttpServer::setup_routes() {
         handle_local_intraday_data(req, res, 3);
     });
 
-    server_->Get("/api/snapshots", [this](const httplib::Request& req, httplib::Response& res) {
+    register_hq_get("/api/snapshots", [this](const httplib::Request& req, httplib::Response& res) {
         handle_get_snapshots(req, res);
     });
     server_->Get("/api/local/snapshots", [this](const httplib::Request& req, httplib::Response& res) {
         handle_get_snapshots(req, res, true);
     });
-    server_->Get("/api/block/meta", [this](const httplib::Request& req, httplib::Response& res) {
+    register_hq_get("/api/block/meta", [this](const httplib::Request& req, httplib::Response& res) {
         handle_block_info(req, res, 0, false);
     });
-    server_->Get("/api/block/content", [this](const httplib::Request& req, httplib::Response& res) {
+    register_hq_get("/api/block/content", [this](const httplib::Request& req, httplib::Response& res) {
         handle_block_info(req, res, 1, false);
     });
-    server_->Get("/api/block/parsed", [this](const httplib::Request& req, httplib::Response& res) {
+    register_hq_get("/api/block/parsed", [this](const httplib::Request& req, httplib::Response& res) {
         handle_block_info(req, res, 2, false);
     });
     server_->Get("/api/local/block/meta", [this](const httplib::Request& req, httplib::Response& res) {
@@ -231,25 +1071,33 @@ void HttpServer::setup_routes() {
         handle_block_info(req, res, 2, true);
     });
 
-    server_->Get("/api/securities", [this](const httplib::Request& req, httplib::Response& res) {
+    register_hq_get("/api/securities", [this](const httplib::Request& req, httplib::Response& res) {
         handle_get_security_list(req, res);
     });
     server_->Get("/api/local/securities", [this](const httplib::Request& req, httplib::Response& res) {
         handle_get_security_list(req, res, true);
     });
 
-    server_->Get("/api/klines", [this](const httplib::Request& req, httplib::Response& res) {
-        handle_get_klines(req, res, false);
-    });
+    register_gated_get(hq_request_gate_, "hq", "/api/klines",
+                       [this](const httplib::Request& req, httplib::Response& res) {
+                           handle_get_klines(req, res, false);
+                       },
+                       [this](const httplib::Request& req, httplib::Response& res) {
+                           return try_serve_cached_klines(req, res, false);
+                       });
 
-    server_->Get("/api/index/klines", [this](const httplib::Request& req, httplib::Response& res) {
-        handle_get_klines(req, res, true);
-    });
-    server_->Get("/api/kdata", [this](const httplib::Request& req, httplib::Response& res) {
+    register_gated_get(hq_request_gate_, "hq", "/api/index/klines",
+                       [this](const httplib::Request& req, httplib::Response& res) {
+                           handle_get_klines(req, res, true);
+                       },
+                       [this](const httplib::Request& req, httplib::Response& res) {
+                           return try_serve_cached_klines(req, res, true);
+                       });
+    register_hq_get("/api/kdata", [this](const httplib::Request& req, httplib::Response& res) {
         handle_get_k_data(req, res);
     });
 
-    server_->Get("/api/finance", [this](const httplib::Request& req, httplib::Response& res) {
+    register_hq_get("/api/finance", [this](const httplib::Request& req, httplib::Response& res) {
         handle_get_finance_info(req, res, false);
     });
     server_->Get("/api/local/finance", [this](const httplib::Request& req, httplib::Response& res) {
@@ -900,8 +1748,83 @@ void HttpServer::handle_get_snapshots(const httplib::Request& req, httplib::Resp
     nlohmann::json ret_array = nlohmann::json::array();
     try {
         for (const auto& snap : snapshots) {
+            std::string trade_date;
+            std::string trade_date_source;
+            if (local) {
+                const std::pair<Category, const char*> candidates[] = {
+                    {Category::k1Minute, "duckdb_1m"},
+                    {Category::kDay, "duckdb_daily"},
+                    {Category::kDayK, "duckdb_daily"},
+                };
+                for (const auto& [category, source] : candidates) {
+                    const auto bars = market_store_->get_klines(snap.market, category, snap.code, 1, 0);
+                    if (bars.empty()) continue;
+                    const auto candidate_date = trade_date_from_kline(bars.front());
+                    if (candidate_date > trade_date) {
+                        trade_date = candidate_date;
+                        trade_date_source = source;
+                    }
+                }
+            } else {
+                const auto cache_key = std::to_string(static_cast<int>(snap.market)) + ":" + snap.code;
+                bool cache_hit = false;
+                {
+                    const auto now = std::chrono::steady_clock::now();
+                    std::lock_guard<std::mutex> lock(trade_date_cache_mutex_);
+                    const auto cached = trade_date_cache_.find(cache_key);
+                    if (cached != trade_date_cache_.end()) {
+                        const auto ttl = cached->second.date.empty()
+                            ? std::chrono::seconds(10) : std::chrono::seconds(60);
+                        if (now - cached->second.checked_at < ttl) {
+                            trade_date = cached->second.date;
+                            trade_date_source = cached->second.source;
+                            cache_hit = true;
+                        }
+                    }
+                }
+
+                if (!cache_hit) {
+                    const auto minute_bars = tdx_hq_api_->get_security_klines(
+                        Category::k1Minute, snap.market, snap.code, 0, 1);
+                    if (!minute_bars.empty()) {
+                        trade_date = trade_date_from_kline(minute_bars.front());
+                        if (!trade_date.empty()) {
+                            trade_date_source = "tdx_0x052d_1m";
+                            if (market_store_) {
+                                market_store_->save_klines(snap.market, Category::k1Minute, snap.code, minute_bars);
+                            }
+                        }
+                    }
+                    if (trade_date.empty()) {
+                        const std::pair<Category, const char*> candidates[] = {
+                            {Category::kDay, "tdx_0x052d_daily"},
+                            {Category::kDayK, "tdx_0x052d_daily"},
+                        };
+                        for (const auto& [category, source] : candidates) {
+                            const auto bars = tdx_hq_api_->get_security_klines(
+                                category, snap.market, snap.code, 0, 1);
+                            if (bars.empty()) continue;
+                            trade_date = trade_date_from_kline(bars.front());
+                            if (!trade_date.empty()) {
+                                trade_date_source = source;
+                                if (market_store_) market_store_->save_klines(snap.market, category, snap.code, bars);
+                                break;
+                            }
+                        }
+                    }
+
+                    // A quote's exchange date changes at most once a day; avoid
+                    // one extra upstream K-line request per symbol on every poll.
+                    std::lock_guard<std::mutex> lock(trade_date_cache_mutex_);
+                    trade_date_cache_[cache_key] = {
+                        trade_date, trade_date_source, std::chrono::steady_clock::now()};
+                }
+            }
             nlohmann::json j;
             to_json(j, snap);
+            j["trade_date"] = trade_date.empty() ? nlohmann::json(nullptr) : nlohmann::json(trade_date);
+            j["trade_date_source"] = trade_date_source.empty()
+                ? nlohmann::json(nullptr) : nlohmann::json(trade_date_source);
             ret_array.emplace_back(j);
         }
     } catch (nlohmann::json::type_error& e) {
@@ -944,6 +1867,44 @@ void HttpServer::handle_get_security_list(const httplib::Request& req, httplib::
     res.set_content(result.dump(), "application/json");
 }
 
+bool HttpServer::try_serve_cached_klines(const httplib::Request& req, httplib::Response& res,
+                                         bool index_bars) {
+    if (!req.has_param("cache_first") ||
+        (req.get_param_value("cache_first") != "1" && req.get_param_value("cache_first") != "true") ||
+        !req.has_param("code") || req.get_param_value("code").empty() ||
+        !market_store_ || !market_store_->available()) {
+        return false;
+    }
+
+    const int market = req.has_param("market") ? std::atoi(req.get_param_value("market").c_str()) : 0;
+    const int category = req.has_param("cat") ? std::atoi(req.get_param_value("cat").c_str()) : 0;
+    const int start = req.has_param("start") ? std::atoi(req.get_param_value("start").c_str()) : 0;
+    const int count = req.has_param("count") ? std::atoi(req.get_param_value("count").c_str()) : 100;
+    if (market < 0 || market > 1 || category < 0 || category > 11 || start < 0 || start > 65535 ||
+        count <= 0 || count > 800) {
+        return false;
+    }
+
+    const auto market_id = static_cast<Market>(market);
+    const auto category_id = static_cast<Category>(category);
+    const auto& code = req.get_param_value("code");
+    auto cached = index_bars
+        ? market_store_->get_index_klines(market_id, category_id, code,
+                                           static_cast<std::uint32_t>(count),
+                                           static_cast<std::uint32_t>(start))
+        : market_store_->get_klines(market_id, category_id, code,
+                                    static_cast<std::uint32_t>(count),
+                                    static_cast<std::uint32_t>(start));
+    if (cached.size() != static_cast<std::size_t>(count)) return false;
+
+    nlohmann::json array = nlohmann::json::array();
+    for (const auto& kline : cached) array.push_back(kline);
+    res.set_header("X-Data-Source", "duckdb");
+    res.set_header("X-Cache", "HIT");
+    res.set_content(array.dump(), "application/json");
+    return true;
+}
+
 void HttpServer::handle_get_klines(const httplib::Request& req, httplib::Response& res, bool index_bars) {
     int cat = 0;
     int market = 0;
@@ -973,6 +1934,14 @@ void HttpServer::handle_get_klines(const httplib::Request& req, httplib::Respons
         return;
     }
 
+    if (market < 0 || market > 1 || cat < 0 || cat > 11 || start < 0 || start > 65535 ||
+        count <= 0 || count > 800) {
+        res.status = 400;
+        res.set_content("{\"error\":\"market, cat, start, or count is out of range\"}",
+                        "application/json");
+        return;
+    }
+
     auto res_klines = index_bars
         ? tdx_hq_api_->get_index_bars((Category)cat, (Market)market, code, start, count)
         : tdx_hq_api_->get_security_bars((Category)cat, (Market)market, code, start, count);
@@ -997,6 +1966,8 @@ void HttpServer::handle_get_klines(const httplib::Request& req, httplib::Respons
         return;
     }
 
+    res.set_header("X-Data-Source", "tdx");
+    res.set_header("X-Cache", "MISS");
     res.set_content(array.dump(), "application/json");
 }
 

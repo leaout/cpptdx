@@ -21,6 +21,22 @@ public:
     std::vector<SecurityInfo> get_security_list(Market market, std::uint32_t start,
                                                 std::uint32_t count);
     std::uint64_t get_security_count(Market market);
+    nlohmann::json get_data_inventory();
+    nlohmann::json get_history_sync_status();
+    bool history_sync_date_complete(std::uint32_t trade_date);
+    std::vector<std::string> get_history_sync_done_codes(std::uint32_t trade_date, Market market);
+    std::vector<std::string> get_history_backfill_done_codes(Market market);
+    bool reset_history_backfill_progress(std::uint32_t trade_date);
+    bool mark_history_backfill_item(Market market, const std::string& code, bool done,
+                                    std::uint32_t latest_bar_date);
+    bool mark_history_sync_item(std::uint32_t trade_date, Market market, const std::string& code,
+                                bool done, std::uint32_t latest_bar_date);
+    bool update_history_sync_run(std::uint32_t trade_date, const std::string& status,
+                                 std::uint32_t total, std::uint32_t completed,
+                                 std::uint32_t failed, const std::string& message);
+    bool prune_history_sync_items(std::uint32_t keep_trade_date);
+    std::uint32_t get_latest_daily_date(Market market, const std::string& code);
+    std::uint32_t get_latest_index_daily_date(Market market, const std::string& code);
     bool save_klines(Market market, Category category, const std::string& code,
                      const std::vector<Kline>& klines);
     bool save_index_klines(Market market, Category category, const std::string& code,
@@ -76,6 +92,7 @@ private:
     std::vector<Kline> get_klines_table(const char* table, Market market, Category category,
                                         const std::string& code, std::uint32_t limit,
                                         std::uint32_t offset);
+    std::uint32_t get_latest_kline_date(const char* table, Market market, const std::string& code);
 };
 
 }  // namespace cpptdx

@@ -35,4 +35,4 @@ Keep protocol access independent from persistence. Route fetched results through
 
 ## Maintenance Notes
 
-Keep protocol request layouts, output field names, and paging behavior aligned with pytdx. New remote fetch handlers should upsert results and have a matching local read route where their results are cacheable. Treat scheduled synchronization and retention policies as separate deployment features; no background refresh is started by the server.
+Keep protocol request layouts, output field names, and paging behavior aligned with pytdx. New remote fetch handlers should upsert results and have a matching local read route where their results are cacheable. The service can bootstrap recent daily bars and update daily bars after market close through the configurable HQ history-sync worker; minute, tick, snapshot, and reference data remain request-filled unless a separate job is added.

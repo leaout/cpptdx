@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#292521">
-  <title>cpptdx｜行情可视化工作台</title>
+  <meta name="theme-color" content="#172438">
+  <title>cpptdx｜行情终端</title>
   <style>
     :root{
       color-scheme:light;
@@ -88,22 +88,176 @@
     @media(max-width:760px){.family.active{border-bottom-color:var(--blue)}.api-item.active{box-shadow:inset 0 -2px var(--blue)}}
     @media(max-width:600px){.quote-strip{grid-template-columns:repeat(2,minmax(0,1fr))}.book-grid{grid-template-columns:1fr}.chart-head{align-items:flex-start;flex-direction:column}}
   </style>
+  <style id="terminal-redesign">
+    :root{
+      color-scheme:light;
+      --canvas:#f2f4f7;
+      --surface:#ffffff;
+      --surface-soft:#f7f8fa;
+      --ink:#1b293a;
+      --navy:#172438;
+      --navy-2:#22344b;
+      --accent:#c39a4b;
+      --line:#dce2e9;
+      --muted:#748092;
+      --positive:#c94f50;
+      --negative:#26816c;
+      --focus:#ad853c;
+      font-family:Inter,"Aptos","Noto Sans SC","Microsoft YaHei",sans-serif;
+      font-feature-settings:"tnum" 1,"lnum" 1;
+    }
+    *{box-sizing:border-box}
+    body{min-height:100vh;margin:0;background:var(--canvas);color:var(--ink);font-size:14px}
+    button,input,select,textarea{font:inherit}
+    button{cursor:pointer}
+    button:disabled{cursor:wait;opacity:.6}
+    [hidden]{display:none!important}
+    .masthead{background:var(--navy);color:#f4f6f9;border:0;border-bottom:3px solid var(--accent)}
+    .masthead-inner{max-width:1760px;min-height:70px;margin:auto;padding:12px 26px;display:flex;align-items:center;justify-content:space-between;gap:24px}
+    .brand{display:flex;align-items:center;gap:13px;min-width:0}
+    .mark{width:40px;height:40px;border:1px solid #c39a4b;border-radius:3px;color:#e2c987;display:grid;place-items:center;font:700 12px "Bahnschrift","Aptos",sans-serif;letter-spacing:.02em;flex:0 0 auto}
+    .brand-title{font-size:17px;font-weight:700;letter-spacing:.01em;color:#fff}
+    .brand-sub{margin-top:3px;color:#b7c1cf;font-size:11px}
+    .statusbar{display:flex;align-items:center;justify-content:flex-end;gap:7px;flex-wrap:wrap}
+    .status{display:flex;align-items:center;gap:7px;padding:7px 9px;border:1px solid #43536a;border-radius:3px;color:#d9e0e8;font-size:11px}
+    .status b{font-weight:600;color:#fff}
+    .led{width:7px;height:7px;border-radius:50%;background:#8994a2}
+    .led.ok{background:#70b693}.led.err{background:#d7776b}
+    .refresh-status{padding:7px 10px;border:1px solid #59677a;border-radius:3px;background:transparent;color:#f2f4f7;font-size:11px}
+    .refresh-status:hover{border-color:var(--accent);background:#22344b}
+    .sync-history{border-color:var(--accent);background:var(--accent);color:#172438;font-weight:700}
+    .sync-history:hover{background:#d2b66f;color:#172438}
+    .sync-feedback{max-width:230px;color:#d9e0e8;font-size:10px;line-height:1.4}
+    .page{max-width:1760px;margin:auto;padding:20px 26px 32px}
+    .intro{display:flex;align-items:flex-end;justify-content:space-between;gap:22px;margin-bottom:15px}
+    h1{margin:0;color:var(--ink);font-size:25px;line-height:1.2;font-weight:720;letter-spacing:-.025em}
+    .intro p{margin:6px 0 0;color:var(--muted);font-size:12px;line-height:1.55}
+    .intro-note{max-width:340px;color:var(--muted);font-size:11px;line-height:1.55;text-align:right}
+    .desk{display:grid;grid-template-columns:246px minmax(0,1fr);align-items:start;gap:14px}
+    .rail,.request,.response{min-width:0;border:1px solid var(--line);border-radius:4px;background:var(--surface);box-shadow:0 1px 2px #1724380a}
+    .rail{position:sticky;top:14px;display:flex;flex-direction:column;max-height:calc(100vh - 28px);min-height:680px;padding:14px 11px 12px;background:var(--navy);border-color:#24364c;color:#edf1f5}
+    .rail-heading{display:flex;justify-content:space-between;align-items:center;margin:1px 6px 10px;font-size:13px;font-weight:700}
+    .rail-heading small{color:#aeb9c8;font-size:10px;font-weight:500}
+    .search{width:100%;margin-bottom:10px;padding:9px 10px;border:1px solid #43536a;border-radius:3px;outline:none;background:#202f43;color:#fff;font-size:12px}
+    .search::placeholder{color:#9ba8b8}
+    .search:focus,.param-input:focus{border-color:var(--accent);box-shadow:0 0 0 2px #c39a4b2b}
+    .families{display:flex;flex-direction:column;gap:2px;margin-bottom:9px}
+    .family{padding:7px 9px;border:0;border-left:2px solid transparent;border-radius:0 2px 2px 0;background:transparent;color:#c1cad5;text-align:left;font-size:11px}
+    .family:hover{background:#22344b;color:#fff}
+    .family.active{border-left-color:var(--accent);background:#26374b;color:#f3dfae;font-weight:700}
+    .api-list{min-height:0;overflow:auto;padding-top:7px;border-top:1px solid #394b62;scrollbar-color:#596a7f transparent;scrollbar-width:thin}
+    .api-item{display:block;width:100%;padding:8px 8px 8px 10px;border:0;border-left:2px solid transparent;border-radius:0;background:transparent;color:#dfe5eb;text-align:left}
+    .api-item:hover{background:#22344b}
+    .api-item.active{border-left-color:var(--accent);background:#2b3c51;color:#fff}
+    .api-name{display:block;margin-bottom:3px;font-size:11px;font-weight:650}
+    .api-path{display:block;color:#9eabba;font:10px/1.4 "Cascadia Code",Consolas,monospace;word-break:break-all}
+    .api-mode{float:right;margin-left:6px;color:#dfc27d;font-size:9px;font-weight:600}
+    .work{display:grid;grid-template-columns:minmax(0,1fr) 326px;grid-template-areas:"response request";align-items:start;gap:14px;min-width:0}
+    .request{grid-area:request;padding:16px 15px 14px}
+    .response{grid-area:response;display:flex;flex-direction:column;min-height:680px;overflow:hidden}
+    .request-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:12px}
+    .section-kicker{display:block;margin-bottom:4px;color:#8792a0;font-size:10px;font-weight:650}
+    .request-title{margin:0;color:var(--ink);font-size:15px;font-weight:700;line-height:1.35}
+    .request-desc{margin:5px 0 0;color:var(--muted);font-size:11px;line-height:1.5}
+    .method{flex:0 0 auto;padding:5px 7px;border:1px solid #d6bf89;border-radius:2px;color:#8d6b2c;font:700 10px "Bahnschrift","Aptos",sans-serif}
+    .route{margin-bottom:11px;padding:8px 9px;border-left:2px solid var(--accent);background:var(--surface-soft);color:#49566a;font:10px/1.55 "Cascadia Code",Consolas,monospace;word-break:break-all}
+    .quick-periods{display:flex;align-items:center;flex-wrap:wrap;gap:4px;margin:-2px 0 12px}
+    .period-label{margin-right:3px;color:var(--muted);font-size:9px}
+    .period-button{padding:5px 8px;border:1px solid var(--line);border-radius:2px;background:#fff;color:#5d6878;font-size:10px}
+    .period-button:hover{border-color:#cdb77f;color:#715625}
+    .period-button.active{border-color:var(--accent);background:#f7f1e3;color:#745b25;font-weight:700}
+    .params-title{margin-bottom:7px;color:var(--muted);font-size:10px}
+    .params{display:grid;grid-template-columns:minmax(0,1fr);gap:9px}
+    .field{min-width:0}.field.wide{grid-column:1/-1}
+    .field-label{display:flex;justify-content:space-between;gap:7px;margin-bottom:4px;color:#49566a;font-size:10px;font-weight:650}
+    .field-hint{color:#8993a0;font-size:9px;font-weight:400;text-align:right}
+    .param-input{width:100%;min-width:0;padding:8px 9px;border:1px solid #d8dee6;border-radius:2px;outline:none;background:#fff;color:#253246;font-size:12px}
+    textarea.param-input{min-height:68px;resize:vertical;font:11px/1.5 "Cascadia Code",Consolas,monospace}
+    .request-actions{display:flex;flex-direction:column;align-items:stretch;gap:10px;margin-top:12px}
+    .request-tip{color:var(--muted);font-size:10px;line-height:1.5}
+    .actions{display:grid;grid-template-columns:auto minmax(0,1fr);gap:7px}
+    .send,.clear{padding:9px 12px;border-radius:2px;font-size:11px;font-weight:700}
+    .send{border:1px solid var(--navy);background:var(--navy);color:#fff}
+    .send:hover{border-color:#263b55;background:#263b55}
+    .clear{border:1px solid #d2d9e1;background:#fff;color:#5e6877}
+    .clear:hover{background:#f2f4f7}
+    .response-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--line)}
+    .response-title{color:var(--ink);font-size:13px;font-weight:700}
+    .response-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+    .badge{padding:5px 7px;border:1px solid #d9dfe6;border-radius:2px;color:#748092;font-size:10px;font-variant-numeric:tabular-nums}
+    .badge.good{border-color:#b8d9c8;background:#f1f8f3;color:#327452}
+    .badge.bad{border-color:#e4c3be;background:#fff5f3;color:#9e4b43}
+    .response-body{flex:1;min-height:0;overflow:auto;padding:14px 15px}
+    .empty{display:flex;min-height:200px;flex-direction:column;justify-content:center;align-items:flex-start;padding:24px;color:var(--muted);font-size:12px;line-height:1.7}
+    .empty strong{margin-bottom:4px;color:var(--ink);font-size:13px}
+    .empty-mark{width:25px;height:2px;margin-bottom:12px;background:var(--accent)}
+    .summary{margin:0 0 9px;color:var(--muted);font-size:10px;font-variant-numeric:tabular-nums}
+    .table-wrap{max-height:480px;overflow:auto;border:1px solid var(--line);border-radius:2px}
+    table{width:100%;border-collapse:collapse;font-size:10px;white-space:nowrap;font-variant-numeric:tabular-nums}
+    th,td{max-width:320px;overflow:hidden;padding:8px 9px;border-bottom:1px solid #e6e9ee;text-align:left;text-overflow:ellipsis}
+    th{position:sticky;top:0;z-index:1;background:#eef1f5;color:#596678;font-size:9px;font-weight:700}
+    td{color:#354153}tr:nth-child(even) td{background:#fafbfc}tr:hover td{background:#f2f4f7}tr:last-child td{border-bottom:0}
+    .raw{margin-top:10px;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+    .raw summary{padding:9px 2px;color:#5d6978;font-size:10px;cursor:pointer}
+    .raw pre{max-height:320px;overflow:auto;margin:0;padding:11px;background:#f4f6f8;color:#364256;font:10px/1.6 "Cascadia Code",Consolas,monospace;white-space:pre-wrap;word-break:break-word}
+    .error{padding:12px;border-left:3px solid var(--positive);background:#fff4f2;color:#843e3b;font:11px/1.6 "Cascadia Code",Consolas,monospace;white-space:pre-wrap;word-break:break-word}
+    .spinner{display:inline-block;width:11px;height:11px;margin-right:7px;border:2px solid #d6dbe1;border-top-color:var(--accent);border-radius:50%;animation:spin .7s linear infinite;vertical-align:-2px}
+    @keyframes spin{to{transform:rotate(360deg)}}
+    :focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+    .market-view{display:grid;gap:13px;margin-bottom:13px}
+    .quote-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:0;border:1px solid var(--line);border-radius:3px;background:#fff}
+    .quote-card{min-width:0;padding:10px 12px;border-right:1px solid #e8ebef;background:transparent}
+    .quote-card:last-child{border-right:0}
+    .quote-label{margin-bottom:5px;color:#788394;font-size:10px}
+    .quote-value{overflow:hidden;color:#253246;font:600 16px/1.25 "Bahnschrift","DIN Alternate","Aptos",sans-serif;font-variant-numeric:tabular-nums;white-space:nowrap;text-overflow:ellipsis}
+    .quote-value.up{color:var(--positive)}.quote-value.down{color:var(--negative)}
+    .quote-value.quote-date{font-size:12px}
+    .quote-sub{margin-top:4px;color:#8792a0;font-size:9px}
+    .chart-panel{overflow:hidden;border:1px solid var(--line);border-radius:3px;background:#fff}
+    .chart-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-bottom:1px solid #e5e9ee}
+    .chart-title{color:#354153;font-size:11px;font-weight:700}
+    .chart-note{color:#808b99;font-size:9px;text-align:right}
+    .chart-scroll{overflow:auto;background:#fff}
+    .market-chart{display:block;width:100%;min-width:680px;height:auto}
+    .market-chart text{fill:#788394;font-family:"Aptos","Noto Sans SC","Microsoft YaHei",sans-serif;font-size:10px;font-variant-numeric:tabular-nums}
+    .chart-grid{stroke:#e8ebef;stroke-width:1}.chart-axis{stroke:#d7dde5;stroke-width:1}.chart-separator{stroke:#d4dbe4;stroke-width:1;stroke-dasharray:3 4}
+    .candle-up,.line-up{stroke:var(--positive);fill:var(--positive)}
+    .candle-down,.line-down{stroke:var(--negative);fill:var(--negative)}
+    .volume-up{fill:var(--positive);opacity:.55}.volume-down{fill:var(--negative);opacity:.55}
+    .price-line{fill:none;stroke:#b78a3e;stroke-width:2}.average-line{fill:none;stroke:#7c8797;stroke-width:1.5;stroke-dasharray:4 3}.chart-cross{stroke:#94a0ae;stroke-width:1;stroke-dasharray:3 3}
+    .book-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+    .book-side{overflow:hidden;border:1px solid var(--line);border-radius:3px;background:#fff}
+    .book-side h3{margin:0;padding:8px 10px;background:#f2f4f7;color:#4e5b6c;font-size:10px}
+    .book-row{display:grid;grid-template-columns:38px minmax(0,1fr) minmax(0,1fr);gap:6px;padding:7px 9px;border-top:1px solid #edf0f3;color:#465366;font:10px "Bahnschrift","Aptos",sans-serif;font-variant-numeric:tabular-nums}
+    .book-row span:last-child{text-align:right;color:#748092}.book-bid .book-price{color:var(--positive)}.book-ask .book-price{color:var(--negative)}
+    .visual-table{margin-top:9px}.visual-table>summary{padding:8px 2px;color:#748092;font-size:10px;cursor:pointer}.visual-table[open]>summary{margin-bottom:9px;border-bottom:1px solid var(--line)}
+    .market-empty{padding:18px 16px;border:1px dashed #cbd3dd;border-radius:3px;background:#fafbfc;color:#6f7b8b;font-size:11px;line-height:1.65}
+    .market-empty strong{display:block;margin-bottom:3px;color:#344154;font-size:12px}
+    @media(max-width:1300px){.desk{grid-template-columns:220px minmax(0,1fr)}.work{grid-template-columns:minmax(0,1fr) 300px}}
+    @media(max-width:1050px){.work{grid-template-columns:minmax(0,1fr);grid-template-areas:"request" "response"}.request{display:grid;grid-template-columns:minmax(200px,.8fr) minmax(0,1.2fr);column-gap:16px;align-items:start}.request-head,.route,.quick-periods,.request-actions{grid-column:1}.request-form,.request form{grid-column:2;grid-row:1 / span 4}.request .params{grid-template-columns:repeat(2,minmax(0,1fr))}.response{min-height:580px}}
+    @media(max-width:760px){.masthead-inner{padding:11px 14px;align-items:flex-start;flex-direction:column;gap:10px}.statusbar{justify-content:flex-start}.page{padding:16px 12px 24px}.intro{align-items:flex-start;flex-direction:column;gap:7px;margin-bottom:12px}.intro-note{max-width:none;text-align:left}.desk{grid-template-columns:minmax(0,1fr)}.rail{position:static;min-height:0;max-height:none;padding:12px}.families{display:flex;flex-direction:row;overflow:auto;gap:4px;margin-bottom:8px}.family{flex:0 0 auto;white-space:nowrap;border-left:0;border-bottom:2px solid transparent;border-radius:0}.family.active{border-bottom-color:var(--accent)}.api-list{display:flex;gap:5px;overflow-x:auto;overflow-y:hidden;padding:7px 0 1px;border-top:1px solid #394b62}.api-item{flex:0 0 158px;width:158px;border:1px solid #394b62;border-radius:2px}.api-item.active{box-shadow:inset 0 -2px var(--accent)}.work{grid-template-areas:"request" "response"}.request{display:block}.request form{display:block}.request .params{grid-template-columns:repeat(2,minmax(0,1fr))}.response{min-height:480px}}
+    @media(max-width:520px){h1{font-size:22px}.brand-sub{max-width:260px}.request{padding:13px}.request .params{grid-template-columns:minmax(0,1fr)}.field.wide{grid-column:auto}.request-actions{align-items:stretch}.actions{grid-template-columns:1fr 1.3fr}.response-head{align-items:flex-start;flex-direction:column}.response-body{padding:11px}.quote-strip{grid-template-columns:repeat(2,minmax(0,1fr))}.quote-card{border-bottom:1px solid #e8ebef}.quote-card:nth-child(2n){border-right:0}.book-grid{grid-template-columns:1fr}.chart-head{align-items:flex-start;flex-direction:column}.chart-note{text-align:left}}
+    @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
+  </style>
 </head>
 <body>
   <header class="masthead">
     <div class="masthead-inner">
-      <div class="brand"><div class="mark" aria-hidden="true">TDX</div><div><div class="brand-title">行情可视化工作台</div><div class="brand-sub">HQ / ExHq 实时行情 · 历史数据 · DuckDB</div></div></div>
+      <div class="brand"><div class="mark" aria-hidden="true">TDX</div><div><div class="brand-title">cpptdx 行情终端</div><div class="brand-sub">市场数据 · 接口检视 · 本地缓存</div></div></div>
       <div class="statusbar" aria-label="服务状态">
         <div class="status"><i id="healthDot" class="led"></i><span>HTTP 服务</span><b id="healthText">检查中</b></div>
         <div class="status"><i id="dbDot" class="led"></i><span>DuckDB</span><b id="dbText">检查中</b></div>
+        <div class="status"><i id="syncDot" class="led"></i><span>一年日线</span><b id="syncText">读取中</b></div>
+        <button id="syncHistory" class="refresh-status sync-history" type="button">一键同步一年</button>
+        <span id="syncFeedback" class="sync-feedback" role="status" aria-live="polite"></span>
         <button id="refreshStatus" class="refresh-status" type="button">刷新状态</button>
       </div>
     </div>
   </header>
   <main class="page">
     <section class="intro">
-      <div><h1>行情图表工作台</h1><p>K 线、分时、盘口与逐笔成交自动生成行情视图；其他接口以表格展示，并保留完整 JSON 响应。</p></div>
-      <div class="intro-note">空图表表示接口当前返回空数组。远程数据成功返回后会写入缓存，可切换本地接口查看。</div>
+      <div><h1>行情终端</h1><p>查看 K 线、分时、快照与逐笔数据，也可直接调试 HQ / ExHq 接口。</p></div>
+      <div class="intro-note">远程请求可写入 DuckDB。本地接口只读缓存；一年日线可在收盘后手动补齐。</div>
     </section>
     <div class="desk">
       <aside class="rail" aria-label="接口目录">
@@ -114,15 +268,16 @@
       </aside>
       <div class="work">
         <section class="request" aria-labelledby="requestTitle">
-          <div class="request-head"><div><h2 id="requestTitle" class="request-title">选择一个接口</h2><p id="requestDesc" class="request-desc">参数会按接口定义自动生成，可以修改后重复请求。</p></div><span class="method">GET</span></div>
+          <div class="request-head"><div><span class="section-kicker">接口调试</span><h2 id="requestTitle" class="request-title">选择一个接口</h2><p id="requestDesc" class="request-desc">参数会按接口定义自动生成，可以修改后重复请求。</p></div><span class="method">GET</span></div>
           <div id="route" class="route">选择左侧接口后显示请求地址</div>
+          <div id="quickPeriods" class="quick-periods" hidden aria-label="K线周期快捷切换"></div>
           <form id="requestForm">
             <div id="fields" class="params"></div>
-            <div class="request-actions"><div class="request-tip">数字字段使用市场编号、页偏移和数量等参数。快照 stocks 参数填入 JSON 数组。</div><div class="actions"><button id="clear" class="clear" type="button">清除结果</button><button id="send" class="send" type="submit">发送请求</button></div></div>
+            <div class="request-actions"><div class="request-tip">数字字段使用市场编号、页偏移和数量等参数。快照 stocks 参数填入 JSON 数组。</div><div class="actions"><button id="clear" class="clear" type="button">清除结果</button><button id="send" class="send" type="submit">运行请求</button></div></div>
           </form>
         </section>
         <section class="response" aria-live="polite" aria-labelledby="responseTitle">
-          <div class="response-head"><div id="responseTitle" class="response-title">行情视图 / 接口数据</div><div class="response-meta"><span id="status" class="badge">尚未请求</span><span id="duration" class="badge">耗时 —</span><span id="contentType" class="badge">—</span></div></div>
+          <div class="response-head"><div><span class="section-kicker">行情视图</span><div id="responseTitle" class="response-title">图表与接口数据</div></div><div class="response-meta"><span id="status" class="badge">尚未请求</span><span id="duration" class="badge">耗时 —</span><span id="contentType" class="badge">—</span></div></div>
           <div id="output" class="response-body"><div class="empty"><i class="empty-mark"></i><strong>请求结果会显示在这里</strong><span>远程接口用于获取行情并填充缓存，本地接口用于核对已落盘数据。</span></div></div>
         </section>
       </div>
@@ -164,13 +319,15 @@
     pair("ExHq 行情","当日逐笔","/api/exhq/transactions",[exMarket,exCode,...pPage]);
     pair("ExHq 行情","历史逐笔","/api/exhq/history/transactions",[exMarket,exCode,f("date","20261112","YYYYMMDD"),...pPage]);
 
-    const familiesEl=document.querySelector("#families"),apiList=document.querySelector("#apiList"),search=document.querySelector("#search"),fieldsEl=document.querySelector("#fields"),routeEl=document.querySelector("#route"),form=document.querySelector("#requestForm"),output=document.querySelector("#output");
+    const familiesEl=document.querySelector("#families"),apiList=document.querySelector("#apiList"),search=document.querySelector("#search"),fieldsEl=document.querySelector("#fields"),routeEl=document.querySelector("#route"),quickPeriodsEl=document.querySelector("#quickPeriods"),form=document.querySelector("#requestForm"),output=document.querySelector("#output");
     let activeGroup="HQ K 线",activeApi=defs.find(d=>d.path==="/api/klines"&&!d.local);
     document.querySelector("#apiCount").textContent=`${defs.length} 个接口`;
     function setBadge(el,text,state=""){el.textContent=text;el.className="badge"+(state?` ${state}`:"")}
     function renderFamilies(){familiesEl.replaceChildren();const groups=[...new Set(defs.map(d=>d.group))];groups.forEach(group=>{const button=document.createElement("button");button.type="button";button.className="family"+(group===activeGroup?" active":"");button.textContent=group;button.setAttribute("aria-pressed",String(group===activeGroup));button.addEventListener("click",()=>{activeGroup=group;renderFamilies();renderList()});familiesEl.append(button)})}
     function renderList(){apiList.replaceChildren();const query=search.value.trim().toLowerCase();const items=defs.filter(d=>d.group===activeGroup&&(!query||`${d.label} ${d.path}`.toLowerCase().includes(query)));if(!items.length){const empty=document.createElement("div");empty.className="empty";empty.textContent="此分类没有匹配的接口";apiList.append(empty);return}items.forEach(d=>{const button=document.createElement("button");button.type="button";button.className="api-item"+(d===activeApi?" active":"");button.setAttribute("role","option");button.setAttribute("aria-selected",String(d===activeApi));const name=document.createElement("span");name.className="api-name";name.textContent=d.label;const mode=document.createElement("span");mode.className="api-mode";mode.textContent=d.local?"缓存":"远程";name.append(mode);const path=document.createElement("span");path.className="api-path";path.textContent=d.path;button.append(name,path);button.addEventListener("click",()=>selectApi(d));apiList.append(button)})}
-    function renderFields(){fieldsEl.replaceChildren();activeApi.fields.forEach(field=>{const label=document.createElement("label");label.className="field"+(field.type==="textarea"?" wide":"");const head=document.createElement("span");head.className="field-label";const key=document.createElement("span");key.textContent=field.key;const hint=document.createElement("span");hint.className="field-hint";hint.textContent=field.hint;head.append(key,hint);const input=document.createElement(field.type==="textarea"?"textarea":"input");input.className="param-input";input.dataset.key=field.key;input.value=field.value;if(field.type!=="textarea"){input.type="text";if(["market","cat","category","start","count","date","start_date","end_date","length","size"].includes(field.key))input.inputMode="numeric"}label.append(head,input);fieldsEl.append(label)});routeEl.textContent=activeApi.path;document.querySelector("#requestTitle").textContent=activeApi.label;document.querySelector("#requestDesc").textContent=activeApi.local?"仅读取 DuckDB 已缓存数据，不会自动访问行情服务器。":"访问已配置的行情服务，并在支持的接口中将结果写入 DuckDB。"}
+    const klinePeriods=[{value:7,label:"1分"},{value:8,label:"1分K"},{value:0,label:"5分"},{value:1,label:"15分"},{value:2,label:"30分"},{value:3,label:"60分"},{value:4,label:"日线"},{value:9,label:"日K"},{value:5,label:"周K"},{value:6,label:"月K"},{value:10,label:"季K"},{value:11,label:"年K"}];
+    function renderQuickPeriods(){quickPeriodsEl.replaceChildren();const input=fieldsEl.querySelector('[data-key="cat"], [data-key="category"]'),supportsKlines=/^\/api\/(?:local\/)?(?:index\/)?klines$/.test(activeApi.path)||/^\/api\/(?:local\/)?exhq\/bars$/.test(activeApi.path);if(!input||!supportsKlines){quickPeriodsEl.hidden=true;return}quickPeriodsEl.hidden=false;const label=document.createElement("span");label.className="period-label";label.textContent="周期";quickPeriodsEl.append(label);klinePeriods.forEach(period=>{const button=document.createElement("button");button.type="button";button.className="period-button"+(String(input.value)===String(period.value)?" active":"");button.textContent=period.label;button.setAttribute("aria-pressed",String(String(input.value)===String(period.value)));button.title=`切换到${period.label}并立即请求`;button.addEventListener("click",()=>{input.value=String(period.value);renderQuickPeriods();form.requestSubmit()});quickPeriodsEl.append(button)});input.addEventListener("input",renderQuickPeriods)}
+    function renderFields(){fieldsEl.replaceChildren();activeApi.fields.forEach(field=>{const label=document.createElement("label");label.className="field"+(field.type==="textarea"?" wide":"");const head=document.createElement("span");head.className="field-label";const key=document.createElement("span");key.textContent=field.key;const hint=document.createElement("span");hint.className="field-hint";hint.textContent=field.hint;head.append(key,hint);const input=document.createElement(field.type==="textarea"?"textarea":"input");input.className="param-input";input.dataset.key=field.key;input.value=field.value;if(field.type!=="textarea"){input.type="text";if(["market","cat","category","start","count","date","start_date","end_date","length","size"].includes(field.key))input.inputMode="numeric"}label.append(head,input);fieldsEl.append(label)});renderQuickPeriods();routeEl.textContent=activeApi.path;document.querySelector("#requestTitle").textContent=activeApi.label;document.querySelector("#requestDesc").textContent=activeApi.local?"仅读取 DuckDB 已缓存数据，不会自动访问行情服务器。":"访问已配置的行情服务，并在支持的接口中将结果写入 DuckDB。"}
     function selectApi(d){activeApi=d;activeGroup=d.group;renderFamilies();renderList();renderFields();setBadge(document.querySelector("#status"),"尚未请求");setBadge(document.querySelector("#duration"),"耗时 —");setBadge(document.querySelector("#contentType"),"—")}
     search.addEventListener("input",renderList);renderFamilies();renderList();renderFields();
     function displayTable(data){const wrap=document.createElement("div"),array=Array.isArray(data),object=data!==null&&typeof data==="object"&&!array;const rows=array?data.slice(0,300):(object?Object.entries(data).map(([字段,值])=>({字段,值})):[{字段:"返回值",值:data}]);const summary=document.createElement("p");summary.className="summary";summary.textContent=array?`共 ${data.length} 条${data.length>300?"，表格显示前 300 条":""}`:(object?`对象含 ${rows.length} 个字段`:"接口返回单个值");wrap.append(summary);if(!rows.length){const empty=document.createElement("div");empty.className="empty";const mark=document.createElement("i");mark.className="empty-mark";const title=document.createElement("strong");title.textContent="没有记录";const note=document.createElement("span");note.textContent="确认证券代码、日期和行情节点后重试；本地接口需要先填充缓存。";empty.append(mark,title,note);wrap.append(empty);return wrap}const columns=array&&rows[0]&&typeof rows[0]==="object"&&!Array.isArray(rows[0])?[...new Set(rows.flatMap(row=>Object.keys(row)))]:array?["序号","值"]:["字段","值"];const scroller=document.createElement("div");scroller.className="table-wrap";const table=document.createElement("table"),thead=document.createElement("thead"),headRow=document.createElement("tr");columns.forEach(column=>{const th=document.createElement("th");th.textContent=column;headRow.append(th)});thead.append(headRow);table.append(thead);const tbody=document.createElement("tbody");rows.forEach((row,index)=>{const tr=document.createElement("tr"),values=array?(row&&typeof row==="object"&&!Array.isArray(row)?columns.map(column=>row[column]):[index+1,row]):[row.字段,row.值];values.forEach(value=>{const td=document.createElement("td");td.textContent=value===undefined?"":typeof value==="object"?JSON.stringify(value):String(value);td.title=td.textContent;tr.append(td)});tbody.append(tr)});table.append(tbody);scroller.append(table);wrap.append(scroller);return wrap}
@@ -208,16 +365,17 @@
       const scroll=document.createElement("div");scroll.className="chart-scroll";scroll.append(chart);panel.append(scroll);
     }
     function detailTable(data,title="查看全部接口记录") {const details=document.createElement("details");details.className="visual-table";const summary=document.createElement("summary");summary.textContent=title;details.append(summary,displayTable(data));return details}
-    function renderKlineView(data,api){const view=document.createElement("div");view.className="market-view";if(!Array.isArray(data)||!data.length){view.append(chartEmpty("接口当前返回空数组；有行情记录时，这里会绘制 OHLC 蜡烛和成交量。"));view.append(displayTable(data));return view}const valid=row=>{const o=Number(row.open),c=Number(row.close),h=Number(row.high),l=Number(row.low),year=Number(row.year??String(row.datetime||"").slice(0,4)),month=Number(row.month??String(row.datetime||"").slice(5,7)),day=Number(row.day??String(row.datetime||"").slice(8,10));return [o,c,h,l].every(Number.isFinite)&&l>0&&h>=Math.max(o,c)&&l<=Math.min(o,c)&&year>=1990&&year<=2100&&month>=1&&month<=12&&day>=1&&day<=31};const clean=data.filter(valid),invalid=data.length-clean.length;if(!clean.length){view.append(chartEmpty(`收到 ${data.length} 条记录，但 OHLC 或日期字段超出有效范围；为避免绘制误导性行情，图表已停用。原始数据仍可在下方展开查看。`));view.append(detailTable(data,"展开原始 K 线数据"));return view}const rows=clean.slice().sort((a,b)=>String(a.datetime||`${a.year||0}-${a.month||0}-${a.day||0}`).localeCompare(String(b.datetime||`${b.year||0}-${b.month||0}-${b.day||0}`)));if(invalid)view.append(chartEmpty(`检测到 ${invalid} 条异常记录，图表仅绘制 ${clean.length} 条有效记录；全部原始记录仍保留在明细表中。`));const latest=rows.at(-1),previous=rows.at(-2),delta=previous?Number(latest.close)-Number(previous.close):0,strip=document.createElement("div");strip.className="quote-strip";[["最新收盘",nice(latest.close)],["涨跌",previous?`${delta>0?"+":""}${nice(delta)}`:"—"],["当日高低",`${nice(latest.high)} / ${nice(latest.low)}`],["成交量",nice(latest.vol,0)],["成交额",nice(latest.amount)]].forEach(([label,value],i)=>{const card=document.createElement("div");card.className="quote-card";const l=document.createElement("div");l.className="quote-label";l.textContent=label;const v=document.createElement("div");v.className="quote-value"+(i===1?(delta>0?" up":delta<0?" down":""):"");v.textContent=value;card.append(l,v);strip.append(card)});const title=api.path.includes("exhq")?"ExHq K 线 · OHLC + 成交量":"K 线 · OHLC + 成交量";const panel=chartPanel(title,`${rows.length} 根 · ${rows[0].datetime||""} — ${latest.datetime||""}`);addSeriesChart(panel,rows,{kind:"candle",volumeKey:"vol"});view.append(strip,panel,detailTable(data,"展开 K 线数据表"));return view}
+    function renderKlineView(data,api){const view=document.createElement("div");view.className="market-view";if(!Array.isArray(data)||!data.length){view.append(chartEmpty("接口当前返回空数组；尝试切换周期，或检查证券代码、行情节点和本地缓存。收到有效记录后会绘制 OHLC 蜡烛和成交量。"));view.append(displayTable(data));return view}const valid=row=>{const o=Number(row.open),c=Number(row.close),h=Number(row.high),l=Number(row.low),year=Number(row.year??String(row.datetime||"").slice(0,4)),month=Number(row.month??String(row.datetime||"").slice(5,7)),day=Number(row.day??String(row.datetime||"").slice(8,10));return [o,c,h,l].every(Number.isFinite)&&l>0&&h>=Math.max(o,c)&&l<=Math.min(o,c)&&year>=1990&&year<=2100&&month>=1&&month<=12&&day>=1&&day<=31};const clean=data.filter(valid),invalid=data.length-clean.length;if(!clean.length){view.append(chartEmpty(`收到 ${data.length} 条记录，但 OHLC 或日期字段超出有效范围；为避免绘制误导性行情，图表已停用。原始数据仍可在下方展开查看。`));view.append(detailTable(data,"展开原始 K 线数据"));return view}const rows=clean.slice().sort((a,b)=>String(a.datetime||`${a.year||0}-${a.month||0}-${a.day||0}`).localeCompare(String(b.datetime||`${b.year||0}-${b.month||0}-${b.day||0}`)));if(invalid)view.append(chartEmpty(`检测到 ${invalid} 条异常记录，图表仅绘制 ${clean.length} 条有效记录；全部原始记录仍保留在明细表中。`));const isExhq=api.path.includes("exhq"),isRange=api.path.endsWith("/range"),volumeKey=isExhq?"trade":"vol",latest=rows.at(-1),previous=rows.at(-2),delta=previous?Number(latest.close)-Number(previous.close):0,pct=previous&&Number(previous.close)!==0?delta/Number(previous.close)*100:null,tone=delta>0?" up":delta<0?" down":"",lastDate=latest.datetime||`${latest.year||""}-${String(latest.month||"").padStart(2,"0")}-${String(latest.day||"").padStart(2,"0")}`,strip=document.createElement("div");strip.className="quote-strip";[["最新收盘",nice(latest.close),""],["较前收",previous?`${delta>0?"+":""}${nice(delta)} · ${pct===null?"—":`${pct>0?"+":""}${nice(pct)}%`}`:"—",tone],["最高 / 最低",`${nice(latest.high)} / ${nice(latest.low)}`,""],["成交量",nice(latest[volumeKey],0),""],[isExhq?(isRange?"结算价":"持仓量"):"成交额",nice(isExhq?(isRange?latest.settlementprice:latest.position):latest.amount,isExhq&&!isRange?0:2),""],["最新日期",lastDate,"date"]].forEach(([label,value,style])=>{const card=document.createElement("div");card.className="quote-card";const l=document.createElement("div");l.className="quote-label";l.textContent=label;const v=document.createElement("div");v.className="quote-value"+style;v.textContent=value;if(style==="date")v.classList.add("quote-date");card.append(l,v);strip.append(card)});const title=isExhq?"ExHq K 线 · OHLC + 成交量":"K 线 · OHLC + 成交量";const panel=chartPanel(title,`${rows.length} 根 · ${rows[0].datetime||""} — ${lastDate}`);addSeriesChart(panel,rows,{kind:"candle",volumeKey});view.append(strip,panel,detailTable(data,"展开 K 线数据表"));return view}
     function renderMinuteView(data,api){const view=document.createElement("div");view.className="market-view";if(!Array.isArray(data)||!data.length){view.append(chartEmpty("接口当前返回空数组；收到分时记录后会绘制价格、均价和成交量。"));view.append(displayTable(data));return view}const rows=data.slice().sort((a,b)=>((a.hour||0)*60+(a.minute||0))-((b.hour||0)*60+(b.minute||0)));const timed=rows.some(row=>Number.isFinite(Number(row.hour))&&Number.isFinite(Number(row.minute)));if(!timed){rows.forEach((row,i)=>row.time=`${String(Math.floor(9+(i/Math.max(rows.length-1,1))*5)).padStart(2,"0")}:${String(Math.floor((i/Math.max(rows.length-1,1)*300)%60)).padStart(2,"0")}`)}const panel=chartPanel(api.path.includes("exhq")?"ExHq 分时 · 价格 / 均价 / 成交量":"分时 · 价格 / 均价 / 成交量",`${rows.length} 个时间点${timed?` · ${rows[0].hour}:${String(rows[0].minute).padStart(2,"0")} — ${rows.at(-1).hour}:${String(rows.at(-1).minute).padStart(2,"0")}`:""}`);addSeriesChart(panel,rows,{kind:"line",volumeKey:api.path.includes("exhq")?"volume":"vol",averageKey:"avg_price"});view.append(panel,detailTable(data,"展开分时数据表"));return view}
     function renderQuoteView(data){const view=document.createElement("div");view.className="market-view";const quotes=Array.isArray(data)?data:(data&&typeof data==="object"?[data]:[]);if(!quotes.length){view.append(chartEmpty("接口没有返回报价记录。确认市场、证券代码及行情节点后重试。"));view.append(displayTable(data));return view}quotes.forEach(quote=>{const strip=document.createElement("div");strip.className="quote-strip";const last=Number(quote.price),prev=Number(quote.last_close??quote.pre_close),delta=last-prev,pct=prev?delta/prev*100:0;const values=[[quote.code||"证券",quote.name||`市场 ${quote.market??"—"}`],["最新价",nice(quote.price)],["涨跌 / 幅",`${Number.isFinite(delta)?(delta>0?"+":"")+nice(delta):"—"} / ${Number.isFinite(pct)?(pct>0?"+":"")+nice(pct)+"%":"—"}`],["今开 / 昨收",`${nice(quote.open)} / ${nice(quote.last_close??quote.pre_close)}`],["最高 / 最低",`${nice(quote.high)} / ${nice(quote.low)}`],["成交量 / 成交额",`${nice(quote.vol??quote.zongliang,0)} / ${nice(quote.amount)}`]];values.forEach(([label,value],i)=>{const card=document.createElement("div");card.className="quote-card";const l=document.createElement("div");l.className="quote-label";l.textContent=label;const v=document.createElement("div");v.className="quote-value"+(i===1||i===2?(delta>0?" up":(delta<0?" down":"")):"");v.textContent=value;card.append(l,v);if(i===0){const sub=document.createElement("div");sub.className="quote-sub";sub.textContent=`${quote.datetime?`时间 ${quote.datetime}`:`代码 ${quote.code||"—"}`} · ${quote.market===0?"深圳":"上海/ExHq"}`;card.append(sub)}strip.append(card)});view.append(strip);
         if([1,2,3,4,5].some(n=>quote[`bid${n}`]!==undefined||quote[`ask${n}`]!==undefined)){const books=document.createElement("div");books.className="book-grid";for(const side of ["bid","ask"]){const book=document.createElement("section");book.className=`book-side book-${side}`;const h=document.createElement("h3");h.textContent=side==="bid"?"买盘 · Bid":"卖盘 · Ask";book.append(h);for(let n=1;n<=5;n++){const row=document.createElement("div");row.className="book-row";const level=document.createElement("span");level.textContent=`${n}档`;const price=document.createElement("span");price.className="book-price";price.textContent=nice(quote[`${side}${n}`]);const volume=document.createElement("span");volume.textContent=nice(quote[`${side}_vol${n}`],0);row.append(level,price,volume);book.append(row)}books.append(book)}view.append(books)}});view.append(detailTable(data,"展开完整报价字段"));return view}
     function renderTape(data,api){const view=document.createElement("div");view.className="market-view";if(!Array.isArray(data)||!data.length){view.append(chartEmpty("当前没有逐笔记录。"));view.append(displayTable(data));return view}const rows=data.slice().reverse().map(row=>({...row,close:row.price,open:row.price,high:row.price,low:row.price}));const panel=chartPanel("逐笔成交 · 价格与成交量",`${data.length} 笔 · 最新成交在表格顶部`);addSeriesChart(panel,rows,{kind:"line",volumeKey:"vol"});view.append(panel,detailTable(data,"展开逐笔成交明细"));return view}
     function renderResult(data,api){const path=api.path;if(/\/(klines|bars|kdata)(\/|$)/.test(path))return renderKlineView(data,api);if(/\/minute$/.test(path)||path.includes("/minute?"))return renderMinuteView(data,api);if(/\/snapshots$/.test(path)||/\/exhq\/quote$/.test(path))return renderQuoteView(data);if(path.includes("transactions"))return renderTape(data,api);return displayTable(data)}
-    form.addEventListener("submit",async event=>{event.preventDefault();const params=new URLSearchParams();fieldsEl.querySelectorAll("[data-key]").forEach(input=>{if(input.value.trim())params.set(input.dataset.key,input.value.trim())});const url=activeApi.path+(params.size?`?${params}`:"");routeEl.textContent=url;output.replaceChildren();const waiting=document.createElement("p");waiting.className="summary";waiting.innerHTML='<i class="spinner"></i>正在请求接口';output.append(waiting);const send=document.querySelector("#send");send.disabled=true;const started=performance.now();try{const response=await fetch(url,{headers:{Accept:"application/json, text/plain, application/octet-stream"}}),elapsed=((performance.now()-started)/1000).toFixed(2),type=response.headers.get("content-type")||"未知";let data;if(type.includes("application/octet-stream")){const bytes=new Uint8Array(await response.arrayBuffer());data=`二进制响应 ${bytes.length} 字节\n十六进制预览（最多 2 KiB）：\n${[...bytes.slice(0,2048)].map(byte=>byte.toString(16).padStart(2,"0")).join(" ")}`}else if(type.includes("json")){const text=await response.text();try{data=JSON.parse(text)}catch{data=text}}else data=await response.text();setBadge(document.querySelector("#status"),`HTTP ${response.status}`,response.ok?"good":"bad");setBadge(document.querySelector("#duration"),`耗时 ${elapsed}s`);setBadge(document.querySelector("#contentType"),type);output.replaceChildren();if(!response.ok){const error=document.createElement("div");error.className="error";error.textContent=typeof data==="string"?data:JSON.stringify(data,null,2);output.append(error)}else output.append(renderResult(data,activeApi),rawPanel(data))}catch(error){setBadge(document.querySelector("#status"),"请求失败","bad");setBadge(document.querySelector("#duration"),`耗时 ${((performance.now()-started)/1000).toFixed(2)}s`);setBadge(document.querySelector("#contentType"),"网络错误");const box=document.createElement("div");box.className="error";box.textContent=String(error);output.replaceChildren(box)}finally{send.disabled=false}});
+    form.addEventListener("submit",async event=>{event.preventDefault();const api=activeApi,params=new URLSearchParams();fieldsEl.querySelectorAll("[data-key]").forEach(input=>{if(input.value.trim())params.set(input.dataset.key,input.value.trim())});const url=api.path+(params.size?`?${params}`:"");routeEl.textContent=url;output.replaceChildren();const waiting=document.createElement("p");waiting.className="summary";waiting.innerHTML='<i class="spinner"></i>正在请求接口';output.append(waiting);const send=document.querySelector("#send");send.disabled=true;const started=performance.now();try{const response=await fetch(url,{headers:{Accept:"application/json, text/plain, application/octet-stream"}}),elapsed=((performance.now()-started)/1000).toFixed(2),type=response.headers.get("content-type")||"未知";let data;if(type.includes("application/octet-stream")){const bytes=new Uint8Array(await response.arrayBuffer());data=`二进制响应 ${bytes.length} 字节\n十六进制预览（最多 2 KiB）：\n${[...bytes.slice(0,2048)].map(byte=>byte.toString(16).padStart(2,"0")).join(" ")}`}else if(type.includes("json")){const text=await response.text();try{data=JSON.parse(text)}catch{data=text}}else data=await response.text();setBadge(document.querySelector("#status"),`HTTP ${response.status}`,response.ok?"good":"bad");setBadge(document.querySelector("#duration"),`耗时 ${elapsed}s`);setBadge(document.querySelector("#contentType"),type);output.replaceChildren();if(!response.ok){const error=document.createElement("div");error.className="error";error.textContent=typeof data==="string"?data:JSON.stringify(data,null,2);output.append(error)}else output.append(renderResult(data,api),rawPanel(data))}catch(error){setBadge(document.querySelector("#status"),"请求失败","bad");setBadge(document.querySelector("#duration"),`耗时 ${((performance.now()-started)/1000).toFixed(2)}s`);setBadge(document.querySelector("#contentType"),"网络错误");const box=document.createElement("div");box.className="error";box.textContent=String(error);output.replaceChildren(box)}finally{send.disabled=false}});
     document.querySelector("#clear").addEventListener("click",()=>{const empty=document.createElement("div");empty.className="empty";const mark=document.createElement("i");mark.className="empty-mark";const title=document.createElement("strong");title.textContent="请求结果会显示在这里";const note=document.createElement("span");note.textContent="远程接口用于获取行情并填充缓存，本地接口用于核对已落盘数据。";empty.append(mark,title,note);output.replaceChildren(empty);setBadge(document.querySelector("#status"),"尚未请求");setBadge(document.querySelector("#duration"),"耗时 —");setBadge(document.querySelector("#contentType"),"—")});
-    async function checkStatus(){const healthDot=document.querySelector("#healthDot"),dbDot=document.querySelector("#dbDot");try{const response=await fetch("/health");if(!response.ok)throw new Error("HTTP status");healthDot.className="led ok";document.querySelector("#healthText").textContent="正常"}catch{healthDot.className="led err";document.querySelector("#healthText").textContent="不可用"}try{const response=await fetch("/api/storage/status"),data=await response.json();dbDot.className="led "+(data.available?"ok":"err");document.querySelector("#dbText").textContent=data.available?"可用":"未启用"}catch{dbDot.className="led err";document.querySelector("#dbText").textContent="不可用"}}
-    document.querySelector("#refreshStatus").addEventListener("click",checkStatus);checkStatus();
+    async function checkStatus(){const healthDot=document.querySelector("#healthDot"),dbDot=document.querySelector("#dbDot");try{const response=await fetch("/health");if(!response.ok)throw new Error("HTTP status");healthDot.className="led ok";document.querySelector("#healthText").textContent="正常"}catch{healthDot.className="led err";document.querySelector("#healthText").textContent="不可用"}try{const response=await fetch("/api/storage/status"),data=await response.json();dbDot.className="led "+(data.available?"ok":"err");document.querySelector("#dbText").textContent=data.available?"可用":"未启用"}catch{dbDot.className="led err";document.querySelector("#dbText").textContent="不可用"}try{const response=await fetch("/api/history-sync/status"),data=await response.json(),runtime=data.runtime||{},last=data.last_run||{},pending=Boolean(runtime.manual_backfill_pending),busy=["running","checking_market_data"].includes(runtime.state),completed=runtime.completed??last.completed??0,total=runtime.total??last.total??0,syncDot=document.querySelector("#syncDot"),syncText=document.querySelector("#syncText"),syncButton=document.querySelector("#syncHistory");syncDot.className="led "+(busy||pending?"ok":last.state==="completed"?"ok":last.failed?"err":"");syncText.textContent=pending?"已排队":busy?`${completed}/${total}`:last.state==="completed"?"完成":last.state==="partial"?`未全成 ${completed}/${total}`:`${data.initial_daily_bars} 根/只`;syncButton.disabled=pending||busy||!data.enabled;syncButton.textContent=pending?"排队等待收盘":busy?"同步进行中":"一键同步一年";syncButton.title=`每只证券请求 ${data.initial_daily_bars} 根日K；${data.close_time} 后执行，运行中可在本栏查看进度`}catch{document.querySelector("#syncDot").className="led err";document.querySelector("#syncText").textContent="不可用";document.querySelector("#syncHistory").disabled=true}}
+    document.querySelector("#syncHistory").addEventListener("click",async()=>{const button=document.querySelector("#syncHistory"),feedback=document.querySelector("#syncFeedback");button.disabled=true;feedback.textContent="正在提交一年日线同步…";try{const response=await fetch("/api/history-sync/backfill",{method:"POST",headers:{Accept:"application/json"}}),data=await response.json();if(!response.ok)throw new Error(data.error||`HTTP ${response.status}`);feedback.textContent=data.message||"同步任务已排队"}catch(error){feedback.textContent=`提交失败：${String(error)}`}await checkStatus()});
+    document.querySelector("#refreshStatus").addEventListener("click",checkStatus);checkStatus();setInterval(checkStatus,15000);
   </script>
 </body>
 </html>
